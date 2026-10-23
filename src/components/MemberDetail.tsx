@@ -85,6 +85,7 @@ export function MemberDetail({
 
         <StepGoal member={member} onPatch={onPatch} />
         <FreeTrial member={member} />
+        <PlaySubscriptions memberId={member.id} />
 
         <h3 style={{ marginTop: 18 }}>Consultation form {intake === null && <span className="badge warn">not filled yet</span>}{intake?.completed && <span className="badge ok">completed</span>}</h3>
         {intake ? (
@@ -219,6 +220,83 @@ function FreeTrial({ member }: { member: Profile }) {
             {busy ? 'Saving…' : state.override ? 'Cancel the extra trial' : 'Allow one more trial'}
           </button>
         </>
+      )}
+    </>
+  );
+}
+
+type PlaySub = {
+  purchase_token: string;
+  plan: string;
+  state: string;
+  expiry_time: string | null;
+  in_trial: boolean;
+  trial_ok: boolean | null;
+  latest_order_id: string | null;
+  test_purchase: boolean;
+};
+
+const PLAY_STATE: Record<string, string> = {
+  SUBSCRIPTION_STATE_ACTIVE: 'active',
+  SUBSCRIPTION_STATE_CANCELED: 'cancelled, running to its end date',
+  SUBSCRIPTION_STATE_IN_GRACE_PERIOD: 'payment failing (grace period)',
+  SUBSCRIPTION_STATE_ON_HOLD: 'on hold: payment failed',
+  SUBSCRIPTION_STATE_PAUSED: 'paused',
+  SUBSCRIPTION_STATE_EXPIRED: 'ended',
+  SUBSCRIPTION_STATE_PENDING: 'payment pending',
+  SUBSCRIPTION_STATE_PENDING_PURCHASE_CANCELED: 'pending payment abandoned',
+};
+
+/**
+ * Google Play subscriptions (0106), as last read from Google by play-verify /
+ * play-rtdn. Read-only here: refunds and cancellations happen in Play Console
+ * (Order management → search the order ID), and Google's notification then
+ * updates the member's plan by itself.
+ */
+function PlaySubscriptions({ memberId }: { memberId: string }) {
+  const [subs, setSubs] = useState<PlaySub[] | null>(null);
+  const [error, setError] = useState<string | null>(null);
+
+  useEffect(() => {
+    let cancelled = false;
+    setSubs(null);
+    setError(null);
+    supabase
+      .from('play_subscriptions')
+      .select('purchase_token, plan, state, expiry_time, in_trial, trial_ok, latest_order_id, test_purchase')
+      .eq('user_id', memberId)
+      .order('updated_at', { ascending: false })
+      .limit(5)
+      .then(({ data, error: e }) => {
+        if (cancelled) return;
+        if (e) setError(e.message.includes('play_subscriptions') ? 'Paste migration 0106 to see Google Play subscriptions.' : e.message);
+        else setSubs((data as PlaySub[]) ?? []);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [memberId]);
+
+  if (subs && subs.length === 0) return null; // never bought through Play: nothing to show
+  return (
+    <>
+      <h3 style={{ marginTop: 18 }}>Google Play</h3>
+      {error ? (
+        <p className="muted">{error}</p>
+      ) : !subs ? (
+        <p className="muted">Loading…</p>
+      ) : (
+        <ul style={{ margin: '4px 0 8px', paddingLeft: 18 }}>
+          {subs.map((s) => (
+            <li key={s.purchase_token}>
+              {PLAN_LABELS[s.plan as Profile['plan']] ?? s.plan}: {PLAY_STATE[s.state] ?? s.state}
+              {s.expiry_time ? `, until ${new Date(s.expiry_time).toLocaleDateString()}` : ''}
+              {s.in_trial ? (s.trial_ok === false ? ' · trial refused' : ' · free trial') : ''}
+              {s.test_purchase ? ' · test purchase' : ''}
+              {s.latest_order_id ? <span className="muted"> · order {s.latest_order_id}</span> : null}
+            </li>
+          ))}
+        </ul>
       )}
     </>
   );
