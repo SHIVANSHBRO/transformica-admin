@@ -12,8 +12,9 @@ import { Profile, displayName } from '../types';
 // their coach and it is indistinguishable afterwards. Deliberate product
 // decision — don't add a "was this really the coach" check expecting one.
 //
-// Voice notes and shared progress pictures render inline here via short-lived
-// signed URLs; the storage policies (0048, 0068) already grant admin select.
+// Voice notes, shared progress pictures and form-scan clips render inline here
+// via short-lived signed URLs; the storage policies (0048, 0068, 0110) already
+// grant admin select.
 
 type ChatMessage = {
   id: string;
@@ -21,7 +22,7 @@ type ChatMessage = {
   client_id: string;
   sender_id: string;
   body: string;
-  kind: 'text' | 'voice' | 'image';
+  kind: 'text' | 'voice' | 'image' | 'form_clip';
   media_path: string | null;
   duration_sec: number | null;
   created_at: string;
@@ -222,7 +223,7 @@ function ThreadModal({
   // Sign every attachment in the thread, batched per bucket.
   useEffect(() => {
     if (!messages) return;
-    const want = (kind: 'voice' | 'image') =>
+    const want = (kind: 'voice' | 'image' | 'form_clip') =>
       messages.filter((m) => m.kind === kind && m.media_path && !media[m.media_path]).map((m) => m.media_path!);
 
     (async () => {
@@ -230,6 +231,7 @@ function ThreadModal({
       for (const [bucket, paths] of [
         ['voice-notes', want('voice')],
         ['chat-images', want('image')],
+        ['form-clips', want('form_clip')],
       ] as const) {
         if (paths.length === 0) continue;
         const { data } = await supabase.storage.from(bucket).createSignedUrls(paths, 3600);
@@ -318,6 +320,15 @@ function ThreadModal({
                           <span className="muted">Loading photo…</span>
                         )}
                         {m.body && m.body !== '📷 Photo' && <div style={{ marginTop: 6 }}>{m.body}</div>}
+                      </>
+                    ) : m.kind === 'form_clip' ? (
+                      <>
+                        {url ? (
+                          <video controls muted playsInline preload="metadata" src={url} style={{ width: 210, aspectRatio: '3 / 4', borderRadius: 10, display: 'block', background: '#0C1122' }} />
+                        ) : (
+                          <span className="muted">Video deleted, or still loading.</span>
+                        )}
+                        <div style={{ marginTop: 6 }}>{m.body}</div>
                       </>
                     ) : (
                       m.body
