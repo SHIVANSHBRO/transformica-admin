@@ -211,7 +211,7 @@ function Stories() {
 
 /* ---------------- Recipes (Recipe of the week) ---------------- */
 
-const emptyRecipe = { name: '', kcal: '', protein: '', carbs: '', fat: '', tag: '', prep: '', servings: '', ingredients: '', instructions: '', imageUrl: '' };
+const emptyRecipe = { name: '', kcal: '', protein: '', carbs: '', fat: '', tag: '', prep: '', servings: '', ingredients: '', instructions: '', imageUrl: '', diet: '', tip: '' };
 
 function Recipes() {
   const toast = useToast();
@@ -255,6 +255,8 @@ function Recipes() {
       ingredients: (r.ingredients ?? []).join('\n'),
       instructions: r.instructions ?? '',
       imageUrl: r.image_url ?? '',
+      diet: r.diet_type ?? '',
+      tip: r.tip ?? '',
     });
     setShow(true);
   }
@@ -265,6 +267,7 @@ function Recipes() {
     if (!form.name.trim()) return toast('Recipe needs a name', 'error');
     if (!Number.isFinite(kcal) || kcal <= 0) return toast('Calories must be a positive number', 'error');
     if (!Number.isFinite(protein) || protein < 0) return toast('Protein must be a number (grams)', 'error');
+    if (!form.diet) return toast('Pick Veg, Vegan, Egg or Non-veg, so members can filter for it', 'error');
     const row = {
       name: form.name.trim(),
       kcal,
@@ -274,6 +277,8 @@ function Recipes() {
       tag: form.tag.trim() || null,
       prep_time_min: form.prep.trim() === '' ? null : Number(form.prep),
       servings: form.servings.trim() === '' ? null : Number(form.servings),
+      diet_type: form.diet,
+      tip: form.tip.trim() || null,
       ingredients: (() => {
         const list = form.ingredients.split('\n').map((s) => s.trim()).filter(Boolean);
         return list.length ? list : null;
@@ -342,6 +347,16 @@ function Recipes() {
           <div className="row" style={{ marginTop: 10 }}>
             <label className="field">Prep + cook (min)<input className="inline" style={{ width: 120 }} type="number" min={0} value={form.prep} onChange={(e) => set('prep')(e.target.value)} placeholder="20" /></label>
             <label className="field">Servings<input className="inline" style={{ width: 100 }} type="number" min={1} value={form.servings} onChange={(e) => set('servings')(e.target.value)} placeholder="2" /></label>
+            <label className="field">
+              Diet
+              <select className="inline" style={{ width: 120 }} value={form.diet} onChange={(e) => set('diet')(e.target.value)}>
+                <option value="">Pick one</option>
+                <option value="veg">Veg</option>
+                <option value="vegan">Vegan</option>
+                <option value="egg">Egg</option>
+                <option value="non_veg">Non-veg</option>
+              </select>
+            </label>
             <span className="muted" style={{ alignSelf: 'flex-end', paddingBottom: 8 }}>Macros above are stated PER SERVING.</span>
           </div>
           <label className="field" style={{ marginTop: 10 }}>
@@ -351,6 +366,10 @@ function Recipes() {
           <label className="field" style={{ marginTop: 10 }}>
             Method — one step per line
             <textarea rows={5} value={form.instructions} onChange={(e) => set('instructions')(e.target.value)} placeholder={'Crumble 150 g paneer…\nSauté onion, tomato & spices…\nServe with 2 phulkas.'} />
+          </label>
+          <label className="field" style={{ marginTop: 10 }}>
+            Tip (optional)
+            <textarea rows={2} value={form.tip} onChange={(e) => set('tip')(e.target.value)} placeholder="Add the paneer last, or it turns rubbery." />
           </label>
           <div className="row" style={{ marginTop: 10 }}>
             <div className="spacer" />

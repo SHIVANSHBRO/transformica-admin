@@ -130,6 +130,8 @@ export type Recipe = {
   ingredients: string[] | null;
   prep_time_min: number | null;
   servings: number | null;
+  diet_type: 'veg' | 'vegan' | 'egg' | 'non_veg' | null;
+  tip: string | null;
   created_at: string;
 };
 
