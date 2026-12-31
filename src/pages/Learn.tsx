@@ -1,10 +1,12 @@
-import React, { useCallback, useEffect, useMemo, useState } from 'react';
+import { useCallback, useEffect, useMemo, useState } from 'react';
 import { supabase } from '../supabase';
-import { useToast } from '../App';
+import { count } from '../lib/format';
+import { Icon } from '../ui/Icon';
+import { Chips, Empty, Figures, Loading, Modal, PageHead, Switch, Tabs, useConfirm, useToast } from '../ui/kit';
 
 /**
- * Learn (0085+): edit the self-study content members read in the app — modules,
- * articles and the quiz bank — without a migration or a release build.
+ * Learn (0085+): edit the self-study content members read in the app: modules,
+ * articles and the quiz bank, without a migration or a release build.
  *
  * Article bodies are a JSON list of typed blocks. The rules below MUST match
  * supabase/seed/learn/blocks.js and the member app's ArticleBlocks renderer
@@ -12,7 +14,7 @@ import { useToast } from '../App';
  * rejected here because the app would silently render it as nothing.
  */
 
-// track: 'training' | 'nutrition' | 'lifestyle' — added by 0096; undefined before it.
+// track: 'training' | 'nutrition' | 'lifestyle', added by 0096.
 type Module = { id: string; slug: string; title: string; subtitle: string | null; accent: string; order_index: number; published: boolean; track?: string | null };
 
 const TRACK_LABEL: Record<string, string> = { training: 'Train', nutrition: 'Eat', lifestyle: 'Live' };
@@ -43,7 +45,7 @@ const BLOCK_HELP = `Block types (one object per block, in reading order):
 {"t":"h","text":"Subheading"}
 {"t":"list","items":["one","two"],"ordered":false}
 {"t":"callout","tone":"tip|myth|science|warn","title":"optional","text":"..."}
-{"t":"stat","value":"10–20","label":"what the number means"}
+{"t":"stat","value":"10 to 20","label":"what the number means"}
 {"t":"table","head":["A","B"],"rows":[["1","2"]],"caption":"optional"}
 {"t":"compare","left":{"title":"..","items":[".."]},"right":{"title":"..","items":[".."]}}
 {"t":"check","q":"Question?","options":["a","b","c"],"answer":1,"why":"Explanation"}
@@ -60,7 +62,7 @@ function validateBody(raw: string, slugs: Set<string>): { blocks: unknown[] | nu
   } catch (e) {
     return { blocks: null, problems: [`Not valid JSON: ${(e as Error).message}`] };
   }
-  if (!Array.isArray(parsed)) return { blocks: null, problems: ['The body must be a JSON list: [ … ]'] };
+  if (!Array.isArray(parsed)) return { blocks: null, problems: ['The body must be a JSON list: [ ... ]'] };
   const problems: string[] = [];
   parsed.forEach((b: any, i) => {
     const at = `Block ${i + 1}`;
@@ -99,13 +101,23 @@ async function me(): Promise<string | null> {
   return data.user?.id ?? null;
 }
 
+// The app's own accent names (learn_modules.accent).
+const ACCENT: Record<string, string> = { teal: '#0e9aa7', orange: '#f0862e', blue: '#2e5cf6', green: '#17c98f', purple: '#7a5cf0', pink: '#e8508a' };
+
+type Track = 'training' | 'nutrition' | 'lifestyle';
+
 export function Learn() {
   const toast = useToast();
-  const [modules, setModules] = useState<Module[]>([]);
+  const [modules, setModules] = useState<Module[] | null>(null);
   const [articles, setArticles] = useState<ArticleMeta[]>([]);
   const [questions, setQuestions] = useState<Question[]>([]);
-  const [stats, setStats] = useState<{ reads: number; sittings: number; finals: number; finalPasses: number } | null>(null);
-  const [loadError, setLoadError] = useState<string | null>(null);
+  const [stats, setStats] = useState<{ reads: number; sittings: number; finals: number; passed: number } | null>(null);
+  const [error, setError] = useState<string | null>(null);
+  const [track, setTrack] = useState<Track>('training');
+  const [open, setOpen] = useState<string | null>(null);
+  const [view, setView] = useState<'articles' | 'quiz'>('articles');
+  const [article, setArticle] = useState<{ module: Module; id?: string; next: number } | null>(null);
+  const [question, setQuestion] = useState<{ module: Module; row?: Question; next: number } | null>(null);
 
   const load = useCallback(async () => {
     const [m, a, q, reads, sittings, finals] = await Promise.all([
@@ -116,363 +128,226 @@ export function Learn() {
       supabase.from('learn_quiz_attempts').select('id', { count: 'exact', head: true }),
       supabase.from('learn_quiz_attempts').select('score, total').eq('scope', 'final'),
     ]);
-    const err = m.error ?? a.error ?? q.error;
-    // The usual cause is 0085 not having been pasted yet.
-    setLoadError(err ? err.message : null);
+    setError((m.error ?? a.error ?? q.error)?.message ?? null);
     setModules((m.data as Module[]) ?? []);
     setArticles((a.data as ArticleMeta[]) ?? []);
     setQuestions((q.data as Question[]) ?? []);
     const f = (finals.data as { score: number; total: number }[]) ?? [];
-    setStats({ reads: reads.count ?? 0, sittings: sittings.count ?? 0, finals: f.length, finalPasses: f.filter((x) => x.total > 0 && x.score / x.total >= 0.7).length });
+    setStats({ reads: reads.count ?? 0, sittings: sittings.count ?? 0, finals: f.length, passed: f.filter((x) => x.total > 0 && x.score / x.total >= 0.7).length });
   }, []);
-
-  useEffect(() => {
-    load();
-  }, [load]);
+  useEffect(() => void load(), [load]);
 
   const slugs = useMemo(() => new Set(articles.map((a) => a.slug)), [articles]);
+  const inTrack = (modules ?? []).filter((m) => (m.track ?? 'training') === track);
 
-  if (loadError) {
-    return (
-      <div className="card">
-        <h2>Learn</h2>
-        <div className="error-box">Couldn't load Learn: {loadError}. If this says a relation does not exist, paste 0085–0087 in the SQL editor first.</div>
-      </div>
-    );
+  async function publish(table: 'learn_modules' | 'learn_articles' | 'learn_questions', id: string, on: boolean, name: string) {
+    const { error: e } = await supabase.from(table).update({ published: on, updated_by: await me() }).eq('id', id);
+    if (e) return toast(e.message, 'error');
+    toast(on ? `${name} is showing` : `${name} is hidden`);
+    await load();
   }
 
   return (
     <>
-      <div className="card">
-        <div className="row">
-          <h2 style={{ margin: 0 }}>Learn</h2>
-          <span className="muted">
-            {modules.length} modules · {articles.length} articles · {questions.length} quiz questions
-          </span>
-        </div>
-        {stats && (
-          <div className="row" style={{ marginTop: 10, gap: 8 }}>
-            <span className="badge dim">{stats.reads} articles read by members</span>
-            <span className="badge dim">{stats.sittings} quiz sittings</span>
-            <span className="badge dim">
-              {stats.finals} finals taken{stats.finals ? ` · ${Math.round((stats.finalPasses / stats.finals) * 100)}% passed` : ''}
-            </span>
-          </div>
-        )}
-      </div>
-
-      {modules.map((m) => (
-        <ModuleCard
-          key={m.id}
-          module={m}
-          articles={articles.filter((a) => a.module_id === m.id)}
-          questions={questions.filter((q) => q.module_id === m.id)}
-          slugs={slugs}
-          onChanged={load}
-          toast={toast}
-        />
-      ))}
+      <PageHead title="Learn" sub={modules ? `${count(modules.length, 'module')}, ${count(articles.length, 'article')} and ${count(questions.length, 'quiz question')}` : ' '} />
+      {error && <div className="error-box" style={{ marginBottom: 16 }}>Learn didn't load: {error}</div>}
+      {stats && <Figures items={[{ label: 'Articles read', value: stats.reads.toLocaleString('en-IN') }, { label: 'Quizzes taken', value: stats.sittings.toLocaleString('en-IN') }, { label: 'Final tests taken', value: stats.finals.toLocaleString('en-IN') }, { label: 'Final tests passed', value: stats.finals ? `${Math.round((stats.passed / stats.finals) * 100)}%` : 'None yet' }]} />}
+      <Tabs value={track} onChange={(t) => (setTrack(t), setOpen(null))} items={(['training', 'nutrition', 'lifestyle'] as Track[]).map((key) => ({ key, label: TRACK_LABEL[key], count: modules?.filter((m) => (m.track ?? 'training') === key).length }))} />
+      {!modules ? <section className="card"><Loading rows={6} /></section> : inTrack.map((m) => {
+        const mine = articles.filter((a) => a.module_id === m.id);
+        const quiz = questions.filter((q) => q.module_id === m.id);
+        const on = open === m.id;
+        return (
+          <section className="card" key={m.id} style={{ marginBottom: 10, padding: on ? undefined : '12px 18px' }}>
+            <div className="row" style={{ flexWrap: 'nowrap' }}>
+              <span style={{ width: 8, height: 30, borderRadius: 4, background: ACCENT[m.accent] ?? 'var(--mist)', flex: 'none' }} />
+              <div className="row" style={{ flex: 1, minWidth: 0, gap: '2px 10px' }}><h2 style={{ margin: 0 }}><button className="linklike" style={{ fontWeight: 600 }} aria-expanded={on} onClick={() => (setOpen(on ? null : m.id), setView('articles'))}>{m.title}</button></h2>
+              <span className="muted">{count(mine.length, 'article')}, {count(quiz.length, 'question')}</span></div>
+              {!m.published && <span className="badge warn">Hidden</span>}
+              <Switch label={`Show ${m.title}`} on={m.published} onChange={(p) => publish('learn_modules', m.id, p, `"${m.title}"`)} />
+            </div>
+            {on && (
+              <div style={{ marginTop: 12 }}>
+                <div className="row" style={{ marginBottom: 6 }}>
+                  <Chips value={view} onChange={setView} items={[{ key: 'articles', label: 'Articles', count: mine.length }, { key: 'quiz', label: 'Quiz', count: quiz.length }]} />
+                  <div className="spacer" />
+                  {view === 'articles' ? <button className="btn small" onClick={() => setArticle({ module: m, next: mine.length })}><Icon name="plus" size={14} />New article</button> : <button className="btn small" onClick={() => setQuestion({ module: m, next: quiz.length })}><Icon name="plus" size={14} />New question</button>}
+                </div>
+                <div className="table-scroll"><table><tbody>
+                  {view === 'articles' ? mine.map((a) => (
+                    <tr key={a.id}>
+                      <td><button className="linklike" onClick={() => setArticle({ module: m, id: a.id, next: a.order_index })}>{a.title}</button><div className="muted">{a.summary}</div></td>
+                      <td className="muted num" style={{ whiteSpace: 'nowrap' }}>{a.read_minutes} min</td>
+                      <td style={{ width: 60 }}><Switch label={`Show ${a.title}`} on={a.published} onChange={(p) => publish('learn_articles', a.id, p, `"${a.title}"`)} /></td>
+                    </tr>
+                  )) : quiz.map((q) => (
+                    <tr key={q.id}>
+                      <td><button className="linklike" onClick={() => setQuestion({ module: m, row: q, next: q.order_index })}>{q.prompt}</button><div className="muted">Answer: {q.options[q.correct_index]}{q.in_final ? '' : '. Not in the final test.'}</div></td>
+                      <td style={{ width: 60 }}><Switch label={`Show "${q.prompt}"`} on={q.published} onChange={(p) => publish('learn_questions', q.id, p, 'The question')} /></td>
+                    </tr>
+                  ))}
+                </tbody></table></div>
+                {(view === 'articles' ? mine : quiz).length === 0 && <Empty icon="learn" title={view === 'articles' ? 'No articles yet' : 'No questions yet'} />}
+              </div>
+            )}
+          </section>
+        );
+      })}
+      {article && <ArticleEditor moduleId={article.module.id} articleId={article.id} next={article.next} slugs={slugs} onClose={() => setArticle(null)} onSaved={() => (setArticle(null), void load())} />}
+      {question && <QuestionEditor module={question.module} row={question.row} next={question.next} articles={articles.filter((a) => a.module_id === question.module.id)} onClose={() => setQuestion(null)} onSaved={() => (setQuestion(null), void load())} />}
     </>
   );
 }
 
-function ModuleCard(props: {
-  module: Module;
-  articles: ArticleMeta[];
-  questions: Question[];
-  slugs: Set<string>;
-  onChanged: () => Promise<void>;
-  toast: (m: string, k?: 'ok' | 'error') => void;
-}) {
-  const { module: m, articles, questions, toast } = props;
-  const [editing, setEditing] = useState<string | 'new' | null>(null);
-  const [showQuiz, setShowQuiz] = useState(false);
-
-  async function togglePublished() {
-    const { error } = await supabase.from('learn_modules').update({ published: !m.published, updated_at: new Date().toISOString(), updated_by: await me() }).eq('id', m.id);
-    if (error) return toast(error.message, 'error');
-    toast(m.published ? `"${m.title}" hidden from members` : `"${m.title}" is live`);
-    await props.onChanged();
-  }
-
-  return (
-    <div className="card">
-      <div className="row">
-        <h2 style={{ margin: 0 }}>{m.order_index + 1}. {m.title}</h2>
-        {m.track && <span className="badge dim">{TRACK_LABEL[m.track] ?? m.track}</span>}
-        {!m.published && <span className="badge warn">hidden</span>}
-        <span className="muted">{articles.length} articles · {questions.length} questions</span>
-        <div className="spacer" />
-        <button className="btn ghost small" onClick={togglePublished}>{m.published ? 'Hide module' : 'Publish module'}</button>
-        <button className="btn ghost small" onClick={() => setShowQuiz((s) => !s)}>{showQuiz ? 'Close quiz bank' : 'Quiz bank'}</button>
-        <button className="btn small" onClick={() => setEditing(editing === 'new' ? null : 'new')}>+ Article</button>
-      </div>
-
-      {editing === 'new' && (
-        <ArticleEditor moduleId={m.id} nextIndex={articles.length} slugs={props.slugs} onClose={() => setEditing(null)} onSaved={props.onChanged} toast={toast} />
-      )}
-
-      <table style={{ marginTop: 10 }}>
-        <tbody>
-          {articles.map((a) => (
-            <React.Fragment key={a.id}>
-              <tr>
-                <td style={{ width: 28 }} className="muted">{a.order_index + 1}</td>
-                <td>
-                  <strong>{a.title}</strong>
-                  <div className="muted">{a.slug} · {a.read_minutes} min</div>
-                </td>
-                <td>{a.published ? <span className="badge ok">live</span> : <span className="badge warn">draft</span>}</td>
-                <td style={{ textAlign: 'right' }}>
-                  <button className="btn ghost small" onClick={() => setEditing(editing === a.id ? null : a.id)}>{editing === a.id ? 'Close' : 'Edit'}</button>
-                </td>
-              </tr>
-              {editing === a.id && (
-                <tr>
-                  <td colSpan={4} style={{ background: '#fafbfe' }}>
-                    <ArticleEditor moduleId={m.id} articleId={a.id} nextIndex={a.order_index} slugs={props.slugs} onClose={() => setEditing(null)} onSaved={props.onChanged} toast={toast} />
-                  </td>
-                </tr>
-              )}
-            </React.Fragment>
-          ))}
-        </tbody>
-      </table>
-
-      {showQuiz && <QuizBank module={m} articles={articles} questions={questions} onChanged={props.onChanged} toast={toast} />}
-    </div>
-  );
-}
-
-function ArticleEditor(props: {
-  moduleId: string;
-  articleId?: string;
-  nextIndex: number;
-  slugs: Set<string>;
-  onClose: () => void;
-  onSaved: () => Promise<void>;
-  toast: (m: string, k?: 'ok' | 'error') => void;
-}) {
-  const { toast } = props;
-  const isNew = !props.articleId;
-  const [slug, setSlug] = useState('');
-  const [title, setTitle] = useState('');
-  const [summary, setSummary] = useState('');
-  const [minutes, setMinutes] = useState('3');
-  const [published, setPublished] = useState(!isNew ? true : false);
-  const [body, setBody] = useState(isNew ? JSON.stringify([{ t: 'p', text: '' }, { t: 'bottomline', text: '' }], null, 2) : '');
-  const [loaded, setLoaded] = useState(isNew);
-  const [saving, setSaving] = useState(false);
-
+function ArticleEditor({ moduleId, articleId, next, slugs, onClose, onSaved }: { moduleId: string; articleId?: string; next: number; slugs: Set<string>; onClose: () => void; onSaved: () => void }) {
+  const toast = useToast();
+  const [f, setF] = useState(articleId ? null : { slug: '', title: '', summary: '', minutes: '3', published: false, body: JSON.stringify([{ t: 'p', text: '' }, { t: 'bottomline', text: '' }], null, 2) });
+  const [error, setError] = useState<string | null>(null);
+  const [busy, setBusy] = useState(false);
   useEffect(() => {
-    if (isNew) return;
-    supabase
-      .from('learn_articles')
-      .select('*')
-      .eq('id', props.articleId!)
-      .single()
-      .then(({ data, error }) => {
-        if (error || !data) return toast(error?.message ?? 'Article not found', 'error');
-        setSlug(data.slug);
-        setTitle(data.title);
-        setSummary(data.summary ?? '');
-        setMinutes(String(data.read_minutes));
-        setPublished(data.published);
-        setBody(JSON.stringify(data.body, null, 2));
-        setLoaded(true);
-      });
-  }, [isNew, props.articleId, toast]);
-
-  const check = useMemo(() => validateBody(body, props.slugs), [body, props.slugs]);
-  const blocks = (check.blocks ?? []) as { t: string }[];
-  const summaryLine = `${blocks.length} blocks · ${blocks.filter((b) => b.t === 'check').length} quick checks · ${blocks.filter((b) => b.t === 'widget').length} widgets`;
+    if (!articleId) return;
+    supabase.from('learn_articles').select('*').eq('id', articleId).single().then(({ data, error: e }) => {
+      if (e || !data) return setError(e?.message ?? 'This article is gone');
+      setF({ slug: data.slug, title: data.title, summary: data.summary ?? '', minutes: String(data.read_minutes), published: data.published, body: JSON.stringify(data.body, null, 2) });
+    });
+  }, [articleId]);
+  const body = f?.body ?? '[]';
+  const check = useMemo(() => validateBody(body, slugs), [body, slugs]);
+  if (!f) return <Modal title="Article" onClose={onClose}>{error ? <div className="error-box">{error}</div> : <Loading />}</Modal>;
+  const put = (p: Partial<typeof f>) => (setF({ ...f, ...p }), setError(null));
 
   async function save() {
-    if (!title.trim()) return toast('Article needs a title', 'error');
-    if (isNew && !/^[a-z0-9]+(-[a-z0-9]+)*$/.test(slug)) return toast('Slug: lowercase words joined by hyphens, e.g. rest-periods', 'error');
-    if (isNew && props.slugs.has(slug)) return toast('That slug is already taken', 'error');
-    if (check.problems.length) return toast(`Fix the body first: ${check.problems[0]}`, 'error');
-    const mins = Number(minutes);
-    if (!Number.isInteger(mins) || mins < 1 || mins > 30) return toast('Read time: whole minutes, 1–30', 'error');
-    setSaving(true);
-    const row = {
-      title: title.trim(),
-      summary: summary.trim() || null,
-      read_minutes: mins,
-      published,
-      body: check.blocks,
-      updated_at: new Date().toISOString(),
-      updated_by: await me(),
-    };
-    const { error } = isNew
-      ? await supabase.from('learn_articles').insert({ ...row, slug, module_id: props.moduleId, order_index: props.nextIndex })
-      : await supabase.from('learn_articles').update(row).eq('id', props.articleId!);
-    setSaving(false);
-    if (error) return toast(error.message, 'error');
-    toast(isNew ? 'Article added' : 'Article saved — live in the app on next open');
-    await props.onSaved();
-    props.onClose();
+    if (!f) return;
+    const minutes = Number(f.minutes);
+    if (!f.title.trim()) return setError('Give the article a title');
+    if (!articleId && !/^[a-z0-9]+(-[a-z0-9]+)*$/.test(f.slug)) return setError('The short name is lowercase words joined by hyphens, like rest-periods');
+    if (!articleId && slugs.has(f.slug)) return setError('Another article already has that short name');
+    if (!Number.isInteger(minutes) || minutes < 1 || minutes > 30) return setError('Minutes to read should be from 1 to 30');
+    if (check.problems.length) return setError('Fix the text first');
+    setBusy(true);
+    const row = { title: f.title.trim(), summary: f.summary.trim() || null, read_minutes: minutes, published: f.published, body: check.blocks, updated_at: new Date().toISOString(), updated_by: await me() };
+    const { error: e } = articleId ? await supabase.from('learn_articles').update(row).eq('id', articleId) : await supabase.from('learn_articles').insert({ ...row, slug: f.slug, module_id: moduleId, order_index: next });
+    setBusy(false);
+    if (e) return setError(e.message);
+    toast(articleId ? 'Article saved' : 'Article added');
+    onSaved();
   }
 
-  if (!loaded) return <div className="muted" style={{ padding: 10 }}>Loading…</div>;
-
   return (
-    <div style={{ marginTop: 10, marginBottom: 6 }}>
-      <div className="row">
-        {isNew && (
-          <label className="field">Slug<input className="inline" style={{ width: 200 }} value={slug} onChange={(e) => setSlug(e.target.value.trim())} placeholder="rest-periods" /></label>
-        )}
-        <label className="field grow">Title<input value={title} onChange={(e) => setTitle(e.target.value)} /></label>
-        <label className="field">Minutes<input className="inline" style={{ width: 80 }} type="number" min={1} max={30} value={minutes} onChange={(e) => setMinutes(e.target.value)} /></label>
-        <label className="field" style={{ alignSelf: 'flex-end', paddingBottom: 8, cursor: 'pointer' }}>
-          <input type="checkbox" checked={published} onChange={(e) => setPublished(e.target.checked)} /> Live
-        </label>
-      </div>
-      <label className="field" style={{ marginTop: 10 }}>Summary (one line, shown in lists)<input value={summary} onChange={(e) => setSummary(e.target.value)} /></label>
-      <label className="field" style={{ marginTop: 10 }}>
-        Body (JSON blocks)
-        <textarea rows={18} value={body} onChange={(e) => setBody(e.target.value)} spellCheck={false} style={{ fontFamily: 'ui-monospace, Menlo, Consolas, monospace', fontSize: 12.5, lineHeight: 1.5 }} />
-      </label>
-      {check.problems.length ? (
-        <div className="error-box" style={{ marginTop: 8 }}>
-          {check.problems.slice(0, 6).map((p) => <div key={p}>{p}</div>)}
-          {check.problems.length > 6 && <div>…and {check.problems.length - 6} more</div>}
+    <Modal title={articleId ? 'Edit article' : 'New article'} onClose={onClose} className="wide">
+      <div className="stack" style={{ gap: 13 }}>
+        <div className="row">
+          <label className="field grow">Title<input value={f.title} onChange={(e) => put({ title: e.target.value })} /></label>
+          {!articleId && <label className="field" style={{ width: 200 }}>Short name<input value={f.slug} placeholder="rest-periods" onChange={(e) => put({ slug: e.target.value.trim() })} /></label>}
+          <label className="field" style={{ width: 130 }}>Minutes to read<input inputMode="numeric" value={f.minutes} onChange={(e) => put({ minutes: e.target.value })} /></label>
         </div>
-      ) : (
-        <div className="ok-box" style={{ marginTop: 8 }}>✓ Valid · {summaryLine}</div>
-      )}
-      <details style={{ marginTop: 8 }}>
-        <summary className="muted" style={{ cursor: 'pointer' }}>Block reference</summary>
-        <pre style={{ fontSize: 11.5, whiteSpace: 'pre-wrap', background: '#fafbfe', border: '1px solid var(--hairline)', borderRadius: 10, padding: 10 }}>{BLOCK_HELP}</pre>
-      </details>
-      <div className="row" style={{ marginTop: 10 }}>
-        <div className="spacer" />
-        <button className="btn ghost" onClick={props.onClose}>Cancel</button>
-        <button className="btn" disabled={saving || check.problems.length > 0} onClick={save}>{saving ? 'Saving…' : isNew ? 'Add article' : 'Save article'}</button>
+        <label className="field">One line for the list<input value={f.summary} onChange={(e) => put({ summary: e.target.value })} /></label>
+        <div className="cols-even">
+          <label className="field">Text, as blocks<textarea rows={20} spellCheck={false} value={f.body} onChange={(e) => put({ body: e.target.value })} style={{ fontFamily: 'ui-monospace, Consolas, monospace', fontSize: 13 }} /></label>
+          <div>
+            <div className="fact-label" style={{ fontWeight: 700, marginBottom: 5 }}>How it reads</div>
+            <div className="meal-block" style={{ maxHeight: 460, overflowY: 'auto', margin: 0 }}><Preview blocks={check.blocks} /></div>
+          </div>
+        </div>
+        {check.problems.length > 0 && <div className="error-box">{check.problems.slice(0, 6).map((p) => <div key={p}>{p}</div>)}{check.problems.length > 6 && <div>And {check.problems.length - 6} more</div>}</div>}
+        <details><summary className="muted" style={{ cursor: 'pointer' }}>The kinds of block you can use</summary><pre style={{ fontSize: 12, whiteSpace: 'pre-wrap' }}>{BLOCK_HELP}</pre></details>
+        {error && <div className="error-box" role="alert">{error}</div>}
+        <div className="row">
+          <label><input type="checkbox" checked={f.published} onChange={(e) => put({ published: e.target.checked })} />Show it to members</label>
+          <div className="spacer" /><button className="btn ghost" onClick={onClose}>Cancel</button><button className="btn" disabled={busy || check.problems.length > 0} onClick={save}>{busy ? 'Saving' : 'Save article'}</button>
+        </div>
       </div>
+    </Modal>
+  );
+}
+
+/** A plain reading of the article, so a mistake shows before it is saved. The app draws it nicer. */
+function Preview({ blocks }: { blocks: unknown[] | null }) {
+  if (!blocks) return <p className="muted">Fix the text to see it here.</p>;
+  const bold = (s: unknown) => String(s ?? '').split('**').map((x, i) => (i % 2 ? <strong key={i}>{x}</strong> : x));
+  const list = (items: unknown, ordered?: boolean) => {
+    const rows = (Array.isArray(items) ? items : []).map((x, i) => <li key={i}>{bold(x)}</li>);
+    return ordered ? <ol style={{ margin: 0, paddingLeft: 20 }}>{rows}</ol> : <ul style={{ margin: 0, paddingLeft: 20 }}>{rows}</ul>;
+  };
+  return (
+    <div className="stack">
+      {blocks.map((raw, i) => {
+        const b = (raw ?? {}) as any;
+        switch (b.t) {
+          case 'p': return <p key={i}>{bold(b.text)}</p>;
+          case 'h': return <h3 key={i} style={{ margin: '6px 0 0' }}>{b.text}</h3>;
+          case 'list': return <div key={i}>{list(b.items, b.ordered)}</div>;
+          case 'callout': return <div key={i} className={b.tone === 'warn' ? 'note-box' : 'ok-box'} style={{ margin: 0 }}>{b.title && <div>{b.title}</div>}<span style={{ fontWeight: 500 }}>{bold(b.text)}</span></div>;
+          case 'stat': return <p key={i}><strong style={{ fontSize: 20 }}>{b.value}</strong> {b.label}</p>;
+          case 'table': return <table key={i}><thead><tr>{(b.head ?? []).map((h: string) => <th key={h}>{h}</th>)}</tr></thead><tbody>{(b.rows ?? []).map((r: string[], k: number) => <tr key={k}>{(Array.isArray(r) ? r : []).map((x, n) => <td key={n}>{x}</td>)}</tr>)}</tbody></table>;
+          case 'compare': return <div key={i} className="row" style={{ alignItems: 'flex-start' }}>{[b.left, b.right].map((s, k) => <div key={k} style={{ flex: 1 }}><strong>{s?.title}</strong>{list(s?.items)}</div>)}</div>;
+          case 'check': return <div key={i}><strong>{b.q}</strong>{(Array.isArray(b.options) ? b.options : []).map((o: string, k: number) => <div key={k} style={k === b.answer ? { color: 'var(--green-ink)', fontWeight: 700 } : undefined}>{o}</div>)}<span className="muted">{b.why}</span></div>;
+          case 'widget': return <p key={i} className="muted">Tool: {b.key}</p>;
+          case 'cta': return <p key={i} style={{ color: 'var(--blue-ink)', fontWeight: 700 }}>{b.label}</p>;
+          case 'bottomline': return <p key={i} style={{ borderTop: '1px solid var(--hairline-strong)', paddingTop: 8 }}><strong>{b.text}</strong></p>;
+          case 'sources': return <div key={i} className="muted">{list(b.items)}</div>;
+          default: return <p key={i} className="muted">Unknown block</p>;
+        }
+      })}
     </div>
   );
 }
 
-const emptyQ = { prompt: '', options: ['', '', '', ''], correct: 0, explanation: '', articleId: '', inFinal: true, published: true };
+function QuestionEditor({ module: m, row, next, articles, onClose, onSaved }: { module: Module; row?: Question; next: number; articles: ArticleMeta[]; onClose: () => void; onSaved: () => void }) {
+  const toast = useToast();
+  const confirm = useConfirm();
+  const [f, setF] = useState({ prompt: row?.prompt ?? '', options: [...(row?.options ?? []), '', '', '', ''].slice(0, Math.max(4, row?.options.length ?? 0)), correct: row?.correct_index ?? 0, why: row?.explanation ?? '', article: row?.article_id ?? '', inFinal: row?.in_final ?? true, published: row?.published ?? true });
+  const [error, setError] = useState<string | null>(null);
+  const [busy, setBusy] = useState(false);
+  const put = (p: Partial<typeof f>) => (setF({ ...f, ...p }), setError(null));
 
-function QuizBank(props: {
-  module: Module;
-  articles: ArticleMeta[];
-  questions: Question[];
-  onChanged: () => Promise<void>;
-  toast: (m: string, k?: 'ok' | 'error') => void;
-}) {
-  const { module: m, articles, questions, toast } = props;
-  const [editing, setEditing] = useState<Question | 'new' | null>(null);
-  const [form, setForm] = useState(emptyQ);
-
-  function open(q: Question | 'new') {
-    setEditing(q);
-    if (q === 'new') setForm(emptyQ);
-    else {
-      const opts = [...q.options];
-      while (opts.length < 4) opts.push('');
-      setForm({ prompt: q.prompt, options: opts, correct: q.correct_index, explanation: q.explanation, articleId: q.article_id ?? '', inFinal: q.in_final, published: q.published });
-    }
+  async function save(e: React.FormEvent) {
+    e.preventDefault();
+    // Empty boxes are dropped, so the right answer's place is worked out again.
+    const kept = f.options.map((o, i) => ({ o: o.trim(), i })).filter((x) => x.o);
+    const correct = kept.findIndex((x) => x.i === f.correct);
+    if (!f.prompt.trim()) return setError('Write the question');
+    if (kept.length < 2) return setError('Give at least two answers');
+    if (correct < 0) return setError('The answer marked as right is empty');
+    if (!f.why.trim()) return setError('Explain the answer. Members read it after they pick.');
+    setBusy(true);
+    const data = { prompt: f.prompt.trim(), options: kept.map((x) => x.o), correct_index: correct, explanation: f.why.trim(), article_id: f.article || null, in_final: f.inFinal, published: f.published, updated_by: await me() };
+    const { error: e2 } = row ? await supabase.from('learn_questions').update(data).eq('id', row.id) : await supabase.from('learn_questions').insert({ ...data, module_id: m.id, slug: `${m.slug}-${Date.now().toString(36)}`, order_index: next });
+    setBusy(false);
+    if (e2) return setError(e2.message);
+    toast(row ? 'Question saved' : 'Question added');
+    onSaved();
   }
-
-  async function save() {
-    // Blank option boxes are dropped; the correct index is remapped to match.
-    const kept = form.options.map((o, i) => ({ o: o.trim(), i })).filter((x) => x.o);
-    const correct = kept.findIndex((x) => x.i === form.correct);
-    if (!form.prompt.trim()) return toast('Question needs a prompt', 'error');
-    if (kept.length < 2) return toast('At least two options', 'error');
-    if (correct < 0) return toast('The option marked correct is empty', 'error');
-    if (!form.explanation.trim()) return toast('Add an explanation — members see it after answering', 'error');
-    const row = {
-      prompt: form.prompt.trim(),
-      options: kept.map((x) => x.o),
-      correct_index: correct,
-      explanation: form.explanation.trim(),
-      article_id: form.articleId || null,
-      in_final: form.inFinal,
-      published: form.published,
-      updated_by: await me(),
-    };
-    const { error } =
-      editing === 'new'
-        ? await supabase.from('learn_questions').insert({ ...row, module_id: m.id, slug: `${m.slug}-${Date.now().toString(36)}`, order_index: questions.length })
-        : await supabase.from('learn_questions').update(row).eq('id', (editing as Question).id);
-    if (error) return toast(error.message, 'error');
-    toast(editing === 'new' ? 'Question added' : 'Question saved');
-    setEditing(null);
-    await props.onChanged();
-  }
-
-  async function remove(q: Question) {
-    if (!window.confirm('Delete this question?')) return;
-    const { error } = await supabase.from('learn_questions').delete().eq('id', q.id);
-    if (error) return toast(error.message, 'error');
+  async function remove() {
+    if (!row || !(await confirm({ title: 'Delete this question?', body: row.prompt, action: 'Delete question', danger: true }))) return;
+    const { error: e } = await supabase.from('learn_questions').delete().eq('id', row.id);
+    if (e) return setError(e.message);
     toast('Question deleted');
-    await props.onChanged();
+    onSaved();
   }
 
   return (
-    <div className="meal-block" style={{ marginTop: 14 }}>
-      <div className="row">
-        <strong>Quiz bank</strong>
-        <span className="muted">{questions.filter((q) => q.published).length} live · the module quiz uses all of them, the final draws from those marked "in final"</span>
-        <div className="spacer" />
-        <button className="btn small" onClick={() => open('new')}>+ Question</button>
-      </div>
-
-      {editing && (
-        <div style={{ marginTop: 10 }}>
-          <label className="field">Question<input value={form.prompt} onChange={(e) => setForm({ ...form, prompt: e.target.value })} /></label>
-          <div style={{ marginTop: 8 }}>
-            {form.options.map((o, i) => (
-              <div key={i} className="row" style={{ marginTop: 6 }}>
-                <input type="radio" name="correct" checked={form.correct === i} onChange={() => setForm({ ...form, correct: i })} title="Correct answer" />
-                <input className="grow" value={o} placeholder={`Option ${String.fromCharCode(65 + i)}${i >= 2 ? ' (optional)' : ''}`} onChange={(e) => setForm({ ...form, options: form.options.map((x, k) => (k === i ? e.target.value : x)) })} />
-              </div>
-            ))}
-            <div className="muted" style={{ marginTop: 4 }}>Select the radio next to the correct answer. Options are shuffled for members.</div>
-          </div>
-          <label className="field" style={{ marginTop: 8 }}>Explanation (shown after answering)<textarea rows={2} value={form.explanation} onChange={(e) => setForm({ ...form, explanation: e.target.value })} /></label>
-          <div className="row" style={{ marginTop: 8 }}>
-            <label className="field">
-              Teaches it (re-read link)
-              <select value={form.articleId} onChange={(e) => setForm({ ...form, articleId: e.target.value })}>
-                <option value="">— none —</option>
-                {articles.map((a) => <option key={a.id} value={a.id}>{a.title}</option>)}
-              </select>
-            </label>
-            <label className="field" style={{ alignSelf: 'flex-end', paddingBottom: 8, cursor: 'pointer' }}>
-              <input type="checkbox" checked={form.inFinal} onChange={(e) => setForm({ ...form, inFinal: e.target.checked })} /> In final
-            </label>
-            <label className="field" style={{ alignSelf: 'flex-end', paddingBottom: 8, cursor: 'pointer' }}>
-              <input type="checkbox" checked={form.published} onChange={(e) => setForm({ ...form, published: e.target.checked })} /> Live
-            </label>
-            <div className="spacer" />
-            <button className="btn ghost" onClick={() => setEditing(null)}>Cancel</button>
-            <button className="btn" onClick={save}>{editing === 'new' ? 'Add question' : 'Save question'}</button>
-          </div>
-        </div>
-      )}
-
-      <table style={{ marginTop: 10 }}>
-        <tbody>
-          {questions.map((q) => (
-            <tr key={q.id}>
-              <td>
-                <strong>{q.prompt}</strong>
-                <div className="muted">✓ {q.options[q.correct_index]}{q.in_final ? '' : ' · not in final'}{q.published ? '' : ' · hidden'}</div>
-              </td>
-              <td className="row" style={{ justifyContent: 'flex-end' }}>
-                <button className="btn ghost small" onClick={() => open(q)}>Edit</button>
-                <button className="btn danger small" onClick={() => remove(q)}>Delete</button>
-              </td>
-            </tr>
+    <Modal title={row ? 'Edit question' : `New question for ${m.title}`} onClose={onClose}>
+      <form className="stack" style={{ gap: 14 }} onSubmit={save}>
+        <label className="field">Question<textarea rows={2} value={f.prompt} onChange={(e) => put({ prompt: e.target.value })} /></label>
+        <div>
+          <div className="fact-label" style={{ fontWeight: 700 }}>Answers. Pick the right one. Members see them in a random order.</div>
+          {f.options.map((o, i) => (
+            <div key={i} className="row" style={{ marginTop: 7, flexWrap: 'nowrap', gap: 4 }}>
+              <input type="radio" name="right" aria-label={`Answer ${i + 1} is right`} checked={f.correct === i} onChange={() => put({ correct: i })} />
+              <input aria-label={`Answer ${i + 1}`} placeholder={i > 1 ? 'Optional' : ''} value={o} onChange={(e) => put({ options: f.options.map((x, k) => (k === i ? e.target.value : x)) })} />
+            </div>
           ))}
-          {questions.length === 0 && <tr><td className="muted">No questions yet.</td></tr>}
-        </tbody>
-      </table>
-    </div>
+        </div>
+        <label className="field">Why it is right<textarea rows={2} value={f.why} onChange={(e) => put({ why: e.target.value })} /></label>
+        <label className="field">Article that teaches it<select value={f.article} onChange={(e) => put({ article: e.target.value })}><option value="">None</option>{articles.map((a) => <option key={a.id} value={a.id}>{a.title}</option>)}</select></label>
+        <div className="row" style={{ gap: 20 }}><label><input type="checkbox" checked={f.inFinal} onChange={(e) => put({ inFinal: e.target.checked })} />Can come up in the final test</label><label><input type="checkbox" checked={f.published} onChange={(e) => put({ published: e.target.checked })} />Show it to members</label></div>
+        {error && <div className="error-box" role="alert">{error}</div>}
+        <div className="row">
+          {row && <button type="button" className="btn danger" onClick={remove}>Delete</button>}
+          <div className="spacer" /><button type="button" className="btn ghost" onClick={onClose}>Cancel</button><button className="btn" disabled={busy}>{busy ? 'Saving' : 'Save question'}</button>
+        </div>
+      </form>
+    </Modal>
   );
 }

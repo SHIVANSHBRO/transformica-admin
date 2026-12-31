@@ -1,533 +1,284 @@
-import React, { useCallback, useEffect, useMemo, useState } from 'react';
+import { Fragment, useCallback, useEffect, useMemo, useState } from 'react';
 import { supabase } from '../supabase';
-import { useToast } from '../App';
-import { MemberPicker } from '../components/MemberPicker';
-import { Exercise, PROGRAMME_GOAL_LABELS, Profile, ProgrammeGoal, WorkoutPlan, WorkoutTemplate, WorkoutTemplateExercise, displayName, formatRir } from '../types';
+import { Exercise, PROGRAMME_GOAL_LABELS, ProgrammeGoal, WorkoutTemplate, WorkoutTemplateExercise, formatRir } from '../types';
+import { AssignMembers } from '../components/AssignMembers';
+import { fetchAll } from '../lib/fetchAll';
+import { count } from '../lib/format';
+import { assignWorkout } from '../lib/members';
+import { Icon } from '../ui/Icon';
+import { Empty, Loading, Modal, PageHead, Switch, useConfirm, useToast } from '../ui/kit';
 
 const DAY_NAMES = ['Sunday', 'Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday', 'Saturday'];
+const WEEK = [1, 2, 3, 4, 5, 6, 0]; // Monday first
+const LEVELS = { novice: 'Novice', intermediate: 'Intermediate', advanced: 'Advanced' } as const;
+type Row = WorkoutTemplate & { exercise_count: number };
+type PlanExercise = WorkoutTemplateExercise & { exercise: { name: string; muscle_group: string } | null };
+type Kind = '' | 'week' | 'session' | 'member' | 'hidden';
 
-type DraftExercise = {
-  exercise_id: string;
-  sets: string;
-  reps: string;
-  weight: string;
-  perSet: boolean; // true → one weight per set (setWeights), false → uniform `weight`
-  setWeights: string[];
-  tut: string;
-  rest: string;
-};
+const byDay = (a: { day_of_week: number | null; order_index: number }, b: { day_of_week: number | null; order_index: number }) =>
+  (a.day_of_week == null ? -1 : WEEK.indexOf(a.day_of_week)) - (b.day_of_week == null ? -1 : WEEK.indexOf(b.day_of_week)) || a.order_index - b.order_index;
 
-const emptyRow = (): DraftExercise => ({ exercise_id: '', sets: '3', reps: '8-12', weight: '', perSet: false, setWeights: [], tut: '40', rest: '90' });
-
-// Keep the per-set weights array the same length as the sets count, seeding
-// new slots from the uniform weight so toggling feels continuous.
-function sizedWeights(r: DraftExercise, sets: number): string[] {
-  return Array.from({ length: Math.max(1, sets) }, (_, i) => r.setWeights[i] ?? r.weight ?? '');
-}
-
-// "8-12" -> 12; matches the app's progressive-overload seeding.
-function parseRepTarget(reps: string): number | null {
-  const m = reps.match(/\d+/g);
-  return m ? Math.max(...m.map(Number)) : null;
+async function readExercises(templateId: string): Promise<PlanExercise[]> {
+  const { data, error } = await supabase.from('workout_plan_template_exercises').select('*, exercise:exercises(name, muscle_group)').eq('template_id', templateId);
+  if (error) throw new Error(error.message);
+  return ((data as unknown as PlanExercise[]) ?? []).sort(byDay);
 }
 
 export function WorkoutPlans() {
   const toast = useToast();
-  const [clients, setClients] = useState<Profile[]>([]);
-  const [exercises, setExercises] = useState<Exercise[]>([]);
-  const [templates, setTemplates] = useState<(WorkoutTemplate & { exercise_count: number })[]>([]);
-
-  // Library filters. They narrow the assign dropdown too.
+  const [templates, setTemplates] = useState<Row[] | null>(null);
+  const [error, setError] = useState<string | null>(null);
   const [q, setQ] = useState('');
-  const [fLevel, setFLevel] = useState('');
-  const [fGoal, setFGoal] = useState('');
-  const [fKind, setFKind] = useState<'' | 'week' | 'session' | 'member'>('');
-  const shown = useMemo(() => {
-    const needle = q.trim().toLowerCase();
-    const isRoutine = (t: WorkoutTemplate) => t.title.startsWith('Ultimate ');
-    return templates
-      .filter((t) => !needle || `${t.title} ${t.description ?? ''}`.toLowerCase().includes(needle))
-      .filter((t) => !fLevel || t.level === fLevel)
-      .filter((t) => !fGoal || t.goal === fGoal)
-      .filter((t) => (fKind === 'session' ? isRoutine(t) : fKind === 'week' ? !isRoutine(t) : fKind === 'member' ? t.member_visible : true))
-      .sort((a, b) => a.title.localeCompare(b.title));
-  }, [templates, q, fLevel, fGoal, fKind]);
+  const [level, setLevel] = useState('');
+  const [goal, setGoal] = useState('');
+  const [kind, setKind] = useState<Kind>('');
+  const [open, setOpen] = useState<{ id: string; rows: PlanExercise[] | null } | null>(null);
+  const [giving, setGiving] = useState<Row | null>(null);
+  const [editing, setEditing] = useState<Row | 'new' | null>(null);
 
-  // Template builder
-  const [showBuilder, setShowBuilder] = useState(false);
-  const [title, setTitle] = useState('');
-  const [rows, setRows] = useState<DraftExercise[]>([emptyRow()]);
-  const [savingTpl, setSavingTpl] = useState(false);
-
-  // Assignment
-  const [tplId, setTplId] = useState('');
-  const [checked, setChecked] = useState<Set<string>>(new Set());
-  const [assigning, setAssigning] = useState(false);
-
-  // Expandable template preview
-  const [expandedId, setExpandedId] = useState<string | null>(null);
-  const [preview, setPreview] = useState<
-    { name: string; muscle_group: string; sets: number; reps: string; weight: string | null; day: number | null; rir: string | null; rest: number | null; notes: string | null }[]
-  >([]);
-
-  async function togglePreview(id: string) {
-    if (expandedId === id) {
-      setExpandedId(null);
-      return;
-    }
-    const { data } = await supabase
-      .from('workout_plan_template_exercises')
-      .select('sets, reps, target_weight_kg, set_weights_kg, day_of_week, rir_low, rir_high, rest_seconds, notes, exercise:exercises(name, muscle_group)')
-      .eq('template_id', id)
-      .order('day_of_week', { nullsFirst: true })
-      .order('order_index');
-    setPreview(
-      ((data as unknown as {
-        sets: number;
-        reps: string;
-        target_weight_kg: number | null;
-        set_weights_kg: (number | null)[] | null;
-        day_of_week: number | null;
-        rir_low: number | null;
-        rir_high: number | null;
-        rest_seconds: number | null;
-        notes: string | null;
-        exercise: { name: string; muscle_group: string };
-      }[]) ?? []).map((r) => ({
-        rest: r.rest_seconds,
-        notes: r.notes,
-        day: r.day_of_week,
-        rir: formatRir(r.rir_low, r.rir_high),
-        name: r.exercise?.name ?? '?',
-        muscle_group: r.exercise?.muscle_group ?? '',
-        sets: r.sets,
-        reps: r.reps,
-        weight: r.set_weights_kg?.length
-          ? r.set_weights_kg.map((w) => (w == null ? '—' : String(w))).join('/')
-          : r.target_weight_kg != null
-            ? String(r.target_weight_kg)
-            : null,
-      }))
-    );
-    setExpandedId(id);
-  }
-
-  // Per-member management
-  const [memberId, setMemberId] = useState('');
-  const [memberPlans, setMemberPlans] = useState<WorkoutPlan[]>([]);
-
-  const loadTemplates = useCallback(async () => {
-    // One request with an embedded count rather than one per template: the
-    // library holds 80+ templates since 0098.
-    const { data: tpls } = await supabase
-      .from('workout_plan_templates')
-      .select('*, workout_plan_template_exercises(count)')
-      .order('created_at', { ascending: false });
-    const list = (tpls as (WorkoutTemplate & { workout_plan_template_exercises: { count: number }[] })[]) ?? [];
-    setTemplates(list.map(({ workout_plan_template_exercises: c, ...t }) => ({ ...t, exercise_count: c?.[0]?.count ?? 0 })));
+  const load = useCallback(async () => {
+    // One request with a count inside, rather than one per plan.
+    const { data, error: e } = await supabase.from('workout_plan_templates').select('*, workout_plan_template_exercises(count)').order('title');
+    setError(e?.message ?? null);
+    setTemplates(((data as (WorkoutTemplate & { workout_plan_template_exercises: { count: number }[] })[]) ?? []).map(({ workout_plan_template_exercises: c, ...t }) => ({ ...t, exercise_count: c?.[0]?.count ?? 0 })));
   }, []);
+  useEffect(() => void load(), [load]);
 
-  useEffect(() => {
-    supabase.from('profiles').select('*').eq('role', 'client').order('first_name')
-      .then(({ data }) => setClients((data as Profile[]) ?? []));
-    supabase.from('exercises').select('id, name, muscle_group, is_compound').order('muscle_group').order('name')
-      .then(({ data }) => setExercises((data as Exercise[]) ?? []));
-    loadTemplates();
-  }, [loadTemplates]);
-
-  const loadMemberPlans = useCallback(async () => {
-    if (!memberId) {
-      setMemberPlans([]);
-      return;
-    }
-    const { data } = await supabase.from('workout_plans').select('*').eq('client_id', memberId).order('created_at', { ascending: false });
-    setMemberPlans((data as WorkoutPlan[]) ?? []);
-  }, [memberId]);
-
-  useEffect(() => {
-    loadMemberPlans();
-  }, [loadMemberPlans]);
-
-  async function saveTemplate() {
-    const chosen = rows.filter((r) => r.exercise_id);
-    if (!title.trim() || chosen.length === 0) {
-      toast('Give the template a title and at least one exercise', 'error');
-      return;
-    }
-    setSavingTpl(true);
-    const { data: tpl, error } = await supabase.from('workout_plan_templates').insert({ title: title.trim() }).select('id').single();
-    if (error || !tpl) {
-      setSavingTpl(false);
-      toast(error?.message ?? 'Could not save template', 'error');
-      return;
-    }
-    const { error: exErr } = await supabase.from('workout_plan_template_exercises').insert(
-      chosen.map((r, i) => {
-        const sets = parseInt(r.sets, 10) || 3;
-        // Per-set mode → jsonb array (null for blank sets); uniform target
-        // stays filled with the first weight so progressive overload and older
-        // app builds keep something sensible to work from.
-        const perSetWeights = r.perSet ? sizedWeights(r, sets).map((w) => (w.trim() ? parseFloat(w) : null)) : null;
-        const hasPerSet = perSetWeights != null && perSetWeights.some((w) => w != null);
-        return {
-          template_id: tpl.id,
-          exercise_id: r.exercise_id,
-          sets,
-          reps: r.reps || '8-12',
-          target_weight_kg: hasPerSet ? perSetWeights!.find((w) => w != null) ?? null : r.weight ? parseFloat(r.weight) : null,
-          set_weights_kg: hasPerSet ? perSetWeights : null,
-          time_under_tension_sec: parseInt(r.tut, 10) || 40,
-          rest_seconds: parseInt(r.rest, 10) || null,
-          order_index: i,
-        };
-      })
+  const list = useMemo(() => {
+    const words = q.toLowerCase().split(/\s+/).filter(Boolean);
+    const single = (t: Row) => t.title.startsWith('Ultimate ');
+    return (templates ?? []).filter((t) =>
+      words.every((w) => `${t.title} ${t.description ?? ''}`.toLowerCase().includes(w)) && (!level || t.level === level) && (!goal || t.goal === goal) &&
+      (kind === 'session' ? single(t) : kind === 'week' ? !single(t) : kind === 'member' ? t.member_visible : kind === 'hidden' ? !t.member_visible : true)
     );
-    setSavingTpl(false);
-    if (exErr) return toast(exErr.message, 'error');
-    toast('Template saved to your library');
-    setTitle('');
-    setRows([emptyRow()]);
-    setShowBuilder(false);
-    await loadTemplates();
-  }
+  }, [templates, q, level, goal, kind]);
 
-  // Publishes/unpublishes a template to the member app's Programmes carousel
-  // (0082). Members read only member_visible rows, enforced by RLS.
-  async function toggleVisible(t: WorkoutTemplate) {
-    const { error } = await supabase
-      .from('workout_plan_templates')
-      .update({ member_visible: !t.member_visible })
-      .eq('id', t.id);
-    if (error) return toast(error.message, 'error');
-    toast(t.member_visible ? `"${t.title}" hidden from members` : `"${t.title}" is now in the member app`);
-    await loadTemplates();
-  }
-
-  async function removeTemplate(t: WorkoutTemplate) {
-    if (!window.confirm(`Delete template "${t.title}"? Plans already assigned to members are kept.`)) return;
-    const { error } = await supabase.from('workout_plan_templates').delete().eq('id', t.id);
-    if (error) return toast(error.message, 'error');
-    toast('Template deleted');
-    await loadTemplates();
-  }
-
-  async function assign() {
-    if (!tplId || checked.size === 0) {
-      toast('Pick a template and at least one member', 'error');
-      return;
+  async function show(t: Row) {
+    if (open?.id === t.id) return setOpen(null);
+    setOpen({ id: t.id, rows: null });
+    try {
+      const rows = await readExercises(t.id);
+      setOpen((o) => (o?.id === t.id ? { id: t.id, rows } : o));
+    } catch (e) {
+      toast((e as Error).message, 'error');
     }
-    setAssigning(true);
-
-    const tpl = templates.find((t) => t.id === tplId)!;
-    // Day first, then position: ordering by order_index alone interleaves
-    // Monday's and Thursday's rows of a multi-day programme.
-    const { data: tplExercises, error: tplErr } = await supabase
-      .from('workout_plan_template_exercises')
-      .select('*')
-      .eq('template_id', tplId)
-      .order('day_of_week', { nullsFirst: true })
-      .order('order_index');
-    if (tplErr || !tplExercises?.length) {
-      setAssigning(false);
-      toast(tplErr?.message ?? 'This template has no exercises', 'error');
-      return;
-    }
-
-    const today = new Date().toISOString().slice(0, 10);
-    const { data: plans, error: planErr } = await supabase
-      .from('workout_plans')
-      .insert(
-        Array.from(checked).map((clientId) => ({
-          client_id: clientId,
-          coach_id: null,
-          title: tpl.title,
-          phase_label: [tpl.level, tpl.goal].filter(Boolean).join(' · ').toUpperCase() || null,
-          starts_on: today,
-        }))
-      )
-      .select('id');
-    if (planErr || !plans) {
-      setAssigning(false);
-      toast(planErr?.message ?? 'Could not create plans', 'error');
-      return;
-    }
-
-    // A row's own weekday wins. Before this every row got TODAY, so a 0079
-    // programme assigned from here landed as one day holding the whole week —
-    // 27 exercises on a single Tuesday for Push/Pull/Legs. Only builder
-    // templates (no weekday) fall back to today, as they always did.
-    const dayOfWeek = new Date().getDay();
-    const { error: exErr } = await supabase.from('workout_plan_exercises').insert(
-      plans.flatMap((p) =>
-        (tplExercises as WorkoutTemplateExercise[]).map((e) => ({
-          plan_id: p.id,
-          exercise_id: e.exercise_id,
-          day_of_week: e.day_of_week ?? dayOfWeek,
-          sets: e.sets,
-          reps: e.reps,
-          rep_target: parseRepTarget(e.reps),
-          target_weight_kg: e.target_weight_kg,
-          set_weights_kg: e.set_weights_kg ?? null,
-          time_under_tension_sec: e.time_under_tension_sec ?? 40,
-          rest_seconds: e.rest_seconds,
-          // The RIR prescription (0082) — without these the member sees a
-          // Pyramid programme as plain sets × reps.
-          rir_low: e.rir_low ?? null,
-          rir_high: e.rir_high ?? null,
-          notes: e.notes ?? null,
-          order_index: e.order_index,
-        }))
-      )
-    );
-    setAssigning(false);
-    if (exErr) {
-      // Don't leave members holding empty plans titled like the template.
-      await supabase.from('workout_plans').delete().in('id', plans.map((p) => p.id));
-      return toast(exErr.message, 'error');
-    }
-    toast(`"${tpl.title}" assigned to ${checked.size} member${checked.size === 1 ? '' : 's'} 🎉`);
-    setChecked(new Set());
-    await loadMemberPlans();
   }
-
-  async function removePlan(p: WorkoutPlan) {
-    if (!window.confirm(`Delete plan "${p.title}" for this member?`)) return;
-    const { error } = await supabase.from('workout_plans').delete().eq('id', p.id);
-    if (error) return toast(error.message, 'error');
-    toast('Plan deleted');
-    await loadMemberPlans();
+  // Members read only member_visible plans, which the database enforces.
+  async function publish(t: Row, on: boolean) {
+    const { error: e } = await supabase.from('workout_plan_templates').update({ member_visible: on }).eq('id', t.id);
+    if (e) return toast(e.message, 'error');
+    setTemplates((all) => all?.map((x) => (x.id === t.id ? { ...x, member_visible: on } : x)) ?? null);
+    toast(on ? `Members can start "${t.title}" themselves now` : `"${t.title}" is hidden from members`);
   }
 
   return (
     <>
-      {/* Template library */}
-      <div className="card">
-        <div className="row">
-          <h2 style={{ margin: 0 }}>Workout plan library</h2>
-          <span className="muted">create once, assign to many · visible to admins only</span>
-          <div className="spacer" />
-          <button className="btn" onClick={() => setShowBuilder((v) => !v)}>{showBuilder ? 'Close' : '+ New template'}</button>
+      <PageHead title="Workout plans" sub="Give a plan from here, or open a member to see and change theirs"><button className="btn" onClick={() => setEditing('new')}><Icon name="plus" size={16} />New plan</button></PageHead>
+      {error && <div className="error-box" style={{ marginBottom: 16 }}>The plans didn't load: {error}</div>}
+      <section className="card">
+        <div className="row" style={{ marginBottom: 12 }}>
+          <input type="search" className="grow" aria-label="Search plans" placeholder="Search: PHUL, fat loss, home" value={q} onChange={(e) => setQ(e.target.value)} />
+          <select className="inline" aria-label="Goal" value={goal} onChange={(e) => setGoal(e.target.value)}><option value="">All goals</option>{(Object.keys(PROGRAMME_GOAL_LABELS) as ProgrammeGoal[]).map((g) => <option key={g} value={g}>{PROGRAMME_GOAL_LABELS[g]}</option>)}</select>
+          <select className="inline" aria-label="Level" value={level} onChange={(e) => setLevel(e.target.value)}><option value="">All levels</option>{Object.entries(LEVELS).map(([k, v]) => <option key={k} value={k}>{v}</option>)}</select>
+          <select className="inline" aria-label="Kind" value={kind} onChange={(e) => setKind(e.target.value as Kind)}><option value="">All kinds</option><option value="week">Weekly plans</option><option value="session">Single sessions</option><option value="member">Members can start</option><option value="hidden">Admins only</option></select>
+          <span className="muted">{count(list.length, 'plan')}</span>
         </div>
-
-        {showBuilder && (
-          <div style={{ marginTop: 14 }}>
-            <label className="field" style={{ maxWidth: 420 }}>
-              Template title
-              <input value={title} onChange={(e) => setTitle(e.target.value)} placeholder="Push/Pull/Legs — Phase 1" />
-            </label>
-            <div style={{ marginTop: 12 }}>
-              {rows.map((r, i) => (
-                <React.Fragment key={i}>
-                <div className="row" style={{ marginBottom: 8 }}>
-                  <select
-                    className="grow"
-                    value={r.exercise_id}
-                    onChange={(e) => setRows(rows.map((x, j) => (j === i ? { ...x, exercise_id: e.target.value } : x)))}
-                  >
-                    <option value="">— exercise —</option>
-                    {exercises.map((ex) => (
-                      <option key={ex.id} value={ex.id}>{ex.muscle_group} · {ex.name}</option>
-                    ))}
-                  </select>
-                  <input className="inline" style={{ width: 70 }} placeholder="sets" value={r.sets}
-                    onChange={(e) => setRows(rows.map((x, j) => (j === i ? { ...x, sets: e.target.value, setWeights: x.perSet ? sizedWeights({ ...x, sets: e.target.value }, parseInt(e.target.value, 10) || 3) : x.setWeights } : x)))} />
-                  <input className="inline" style={{ width: 90 }} placeholder="reps (8-12)" value={r.reps}
-                    onChange={(e) => setRows(rows.map((x, j) => (j === i ? { ...x, reps: e.target.value } : x)))} />
-                  {!r.perSet && (
-                    <input className="inline" style={{ width: 90 }} placeholder="kg (opt.)" value={r.weight}
-                      onChange={(e) => setRows(rows.map((x, j) => (j === i ? { ...x, weight: e.target.value } : x)))} />
+        {!templates ? <Loading rows={8} /> : list.length === 0 ? <Empty icon="workouts" title={templates.length ? 'No plan matches' : 'No plans yet'} /> : (
+          <div className="table-scroll"><table>
+            <thead><tr><th>Plan</th><th>Goal</th><th>Level</th><th className="r">Days</th><th className="r">Exercises</th><th>Members can start it</th><th /></tr></thead>
+            <tbody>
+              {list.map((t) => (
+                <Fragment key={t.id}>
+                  <tr>
+                    <td><button className="linklike" aria-expanded={open?.id === t.id} onClick={() => show(t)}>{t.title}</button></td>
+                    <td className="muted">{t.goal ? PROGRAMME_GOAL_LABELS[t.goal] : ''}</td><td className="muted">{t.level ? LEVELS[t.level] : ''}</td><td className="r num">{t.days_per_week}</td><td className="r num">{t.exercise_count}</td>
+                    <td><Switch label={`Members can start ${t.title}`} on={t.member_visible} onChange={(on) => publish(t, on)} /></td>
+                    <td><div className="row-actions"><button className="btn small" onClick={() => setGiving(t)}>Give</button><button className="btn ghost small" onClick={() => setEditing(t)}>Edit</button></div></td>
+                  </tr>
+                  {open?.id === t.id && (
+                    <tr><td colSpan={7} className="opened">
+                      {t.description && <p style={{ maxWidth: '72ch', marginBottom: 10 }}>{t.description}</p>}
+                      {!open.rows ? <Loading rows={3} /> : open.rows.map((e, i) => (
+                        <Fragment key={e.id}>
+                          {e.day_of_week != null && (i === 0 || open.rows![i - 1].day_of_week !== e.day_of_week) && <h3 style={{ margin: i ? '12px 0 4px' : '0 0 4px' }}>{DAY_NAMES[e.day_of_week]}</h3>}
+                          <div style={{ padding: '2px 0' }}><strong>{e.exercise?.name ?? 'Deleted exercise'}</strong> <span className="muted num">{e.sets} × {e.reps}{weightText(e)}{formatRir(e.rir_low, e.rir_high) ? `, ${formatRir(e.rir_low, e.rir_high)}` : ''}{e.rest_seconds ? `, rest ${e.rest_seconds} s` : ''}</span>{e.notes && <span className="muted">. {e.notes}</span>}</div>
+                        </Fragment>
+                      ))}
+                    </td></tr>
                   )}
-                  <button
-                    className={`btn ghost small${r.perSet ? ' active' : ''}`}
-                    title={r.perSet ? 'Back to one weight for every set' : 'Set a different weight for each set (e.g. 40/50/60)'}
-                    onClick={() =>
-                      setRows(rows.map((x, j) =>
-                        j === i ? { ...x, perSet: !x.perSet, setWeights: !x.perSet ? sizedWeights(x, parseInt(x.sets, 10) || 3) : x.setWeights } : x
-                      ))
-                    }
-                  >
-                    {r.perSet ? 'same kg' : 'kg / set'}
-                  </button>
-                  <input className="inline" style={{ width: 78 }} placeholder="TUT s" title="Time under tension (seconds)" value={r.tut}
-                    onChange={(e) => setRows(rows.map((x, j) => (j === i ? { ...x, tut: e.target.value } : x)))} />
-                  <input className="inline" style={{ width: 78 }} placeholder="rest s" title="Rest between sets (seconds)" value={r.rest}
-                    onChange={(e) => setRows(rows.map((x, j) => (j === i ? { ...x, rest: e.target.value } : x)))} />
-                  <button className="icon-btn" style={{ width: 34, height: 34 }} onClick={() => setRows(rows.filter((_, j) => j !== i))} title="Remove row">✕</button>
-                </div>
-                {r.perSet && (
-                  <div className="row" style={{ marginBottom: 8, marginTop: -2, paddingLeft: 12, flexWrap: 'wrap' }}>
-                    <span className="muted" style={{ fontSize: 12 }}>weight per set (kg):</span>
-                    {sizedWeights(r, parseInt(r.sets, 10) || 3).map((w, k) => (
-                      <input
-                        key={k}
-                        className="inline"
-                        style={{ width: 64 }}
-                        placeholder={`set ${k + 1}`}
-                        value={w}
-                        onChange={(e) =>
-                          setRows(rows.map((x, j) => {
-                            if (j !== i) return x;
-                            const next = sizedWeights(x, parseInt(x.sets, 10) || 3);
-                            next[k] = e.target.value;
-                            return { ...x, setWeights: next };
-                          }))
-                        }
-                      />
-                    ))}
-                  </div>
-                )}
-                </React.Fragment>
+                </Fragment>
               ))}
-              <div className="row" style={{ marginTop: 10 }}>
-                <button className="btn ghost small" onClick={() => setRows([...rows, emptyRow()])}>+ Add exercise</button>
-                <div className="spacer" />
-                <button className="btn" disabled={savingTpl} onClick={saveTemplate}>{savingTpl ? 'Saving…' : 'Save template'}</button>
-              </div>
-            </div>
+            </tbody>
+          </table></div>
+        )}
+      </section>
+      {giving && <AssignMembers title={giving.title} assign={(ids) => assignWorkout(giving, ids)} onClose={() => setGiving(null)} />}
+      {editing && <PlanEditor plan={editing === 'new' ? null : editing} onClose={() => setEditing(null)} onSaved={() => (setEditing(null), setOpen(null), void load())} />}
+    </>
+  );
+}
+
+function weightText(e: WorkoutTemplateExercise): string {
+  if (e.set_weights_kg?.length) return ` at ${e.set_weights_kg.map((w) => w ?? '?').join(', ')} kg`;
+  return e.target_weight_kg != null ? ` at ${Number(e.target_weight_kg)} kg` : '';
+}
+
+/* ---------- editor ---------- */
+
+type Draft = { key: number; exercise: string; day: string; sets: string; reps: string; rirLow: string; rirHigh: string; rest: string; weight: string; notes: string; tut: number | null; was?: { id: string; name: string } };
+let nextKey = 1;
+const blank = (day: string): Draft => ({ key: nextKey++, exercise: '', day, sets: '3', reps: '8-12', rirLow: '', rirHigh: '', rest: '90', weight: '', notes: '', tut: 40 });
+
+function PlanEditor({ plan, onClose, onSaved }: { plan: Row | null; onClose: () => void; onSaved: () => void }) {
+  const toast = useToast();
+  const confirm = useConfirm();
+  const [f, setF] = useState({ title: plan?.title ?? '', description: plan?.description ?? '', level: plan?.level ?? '', goal: plan?.goal ?? '' });
+  const [rows, setRows] = useState<Draft[] | null>(plan ? null : [blank('1')]);
+  const [names, setNames] = useState<Map<string, string>>(new Map()); // lower-case name -> id
+  const [labels, setLabels] = useState<string[]>([]);
+  const [error, setError] = useState<string | null>(null);
+  const [busy, setBusy] = useState(false);
+
+  useEffect(() => {
+    (async () => {
+      const all = await fetchAll<Pick<Exercise, 'id' | 'name'>>((a, b) => supabase.from('exercises').select('id, name').is('created_by', null).order('name').order('id').range(a, b));
+      const map = new Map(all.map((e) => [e.name.toLowerCase(), e.id]));
+      if (plan) {
+        const old = await readExercises(plan.id);
+        const text = (v: number | null) => (v == null ? '' : String(Number(v)));
+        setRows(old.map((r) => ({
+          key: nextKey++, exercise: r.exercise?.name ?? '', day: r.day_of_week == null ? '' : String(r.day_of_week), sets: String(r.sets), reps: r.reps, rirLow: text(r.rir_low), rirHigh: text(r.rir_high), rest: text(r.rest_seconds),
+          weight: r.set_weights_kg?.length ? r.set_weights_kg.map((w) => w ?? '').join('/') : text(r.target_weight_kg), notes: r.notes ?? '', tut: r.time_under_tension_sec, was: { id: r.exercise_id, name: r.exercise?.name ?? '' },
+        })));
+      }
+      setNames(map);
+      setLabels(all.map((e) => e.name));
+    })().catch((e: Error) => setError(e.message));
+  }, [plan]);
+
+  // An exercise nobody changed keeps its own id, even when it isn't in the shared library or shares a name with one that is.
+  const idOf = (r: Draft) => (r.was && r.was.name && r.was.name === r.exercise.trim() ? r.was.id : names.get(r.exercise.trim().toLowerCase()));
+  const put = (key: number, p: Partial<Draft>) => (setRows((all) => all?.map((r) => (r.key === key ? { ...r, ...p } : r)) ?? null), setError(null));
+  function move(i: number, by: -1 | 1) {
+    setRows((all) => {
+      if (!all || !all[i + by]) return all;
+      const next = [...all];
+      [next[i], next[i + by]] = [next[i + by], next[i]];
+      return next;
+    });
+  }
+
+  async function save() {
+    const used = (rows ?? []).filter((r) => r.exercise.trim());
+    if (!f.title.trim()) return setError('Give the plan a name');
+    if ((rows ?? []).some((r) => r.was && !r.exercise.trim())) return setError('One row has no exercise. Pick one, or remove the row.');
+    if (used.length === 0) return setError('Add at least one exercise');
+    const place = new Map<string, number>();
+    const out: Record<string, unknown>[] = [];
+    for (const r of used) {
+      const id = idOf(r);
+      if (!id) return setError(`"${r.exercise}" isn't in the exercise library. Pick one from the list.`);
+      const whole = (s: string) => (/^\d+$/.test(s.trim()) ? Number(s) : null);
+      const sets = whole(r.sets);
+      if (!sets || sets > 20) return setError(`${r.exercise}: the number of sets should be from 1 to 20`);
+      if (!r.reps.trim()) return setError(`${r.exercise}: enter the reps, like 8-12`);
+      const [low, high] = [whole(r.rirLow), whole(r.rirHigh)];
+      if ((r.rirLow.trim() && (low == null || low > 10)) || (r.rirHigh.trim() && (high == null || high > 10)) || (high != null && (low == null || high < low))) return setError(`${r.exercise}: reps in reserve go from low to high, like 1 and 2`);
+      // "40" is one weight for every set, "40/50/60" is one for each.
+      const kilos = r.weight.split('/').map((w) => (w.trim() === '' ? null : Number(w)));
+      if (kilos.some((w) => w != null && !(w >= 0 && w < 1000))) return setError(`${r.exercise}: write the weight as 40, or as 40/50/60 for each set`);
+      if (kilos.length > 1 && kilos.length !== sets) return setError(`${r.exercise}: ${kilos.length} weights for ${sets} sets`);
+      const n = place.get(r.day) ?? 0;
+      place.set(r.day, n + 1);
+      out.push({
+        exercise_id: id, day_of_week: r.day === '' ? null : Number(r.day), sets, reps: r.reps.trim(), rir_low: low, rir_high: high === low ? null : high, rest_seconds: whole(r.rest), time_under_tension_sec: r.tut,
+        target_weight_kg: kilos.find((w) => w != null) ?? null, set_weights_kg: kilos.length > 1 ? kilos : null, notes: r.notes.trim() || null, order_index: n,
+      });
+    }
+    const days = new Set(used.map((r) => r.day).filter(Boolean)).size;
+    if (days > 0 && used.some((r) => r.day === '')) return setError('Give every exercise a day, or none of them');
+
+    setBusy(true);
+    const head = { title: f.title.trim(), description: f.description.trim() || null, level: f.level || null, goal: f.goal || null, days_per_week: days || 1 };
+    const fail = (m: string) => (setBusy(false), setError(m));
+    let id = plan?.id;
+    let old: string[] = [];
+    if (id) {
+      const { data, error: e } = await supabase.from('workout_plan_template_exercises').select('id').eq('template_id', id);
+      if (e) return fail(e.message);
+      old = (data ?? []).map((r) => r.id as string);
+    } else {
+      const { data, error: e } = await supabase.from('workout_plan_templates').insert(head).select('id').single();
+      if (e || !data) return fail(e?.message ?? 'The plan was not saved');
+      id = data.id as string;
+    }
+    // The new rows go in before the old ones go out, so a failure never leaves an empty plan.
+    const { error: rowError } = await supabase.from('workout_plan_template_exercises').insert(out.map((r) => ({ ...r, template_id: id })));
+    if (rowError) {
+      if (!plan) await supabase.from('workout_plan_templates').delete().eq('id', id);
+      return fail(rowError.message);
+    }
+    if (plan) {
+      const { error: e1 } = old.length ? await supabase.from('workout_plan_template_exercises').delete().in('id', old) : { error: null };
+      const { error: e2 } = await supabase.from('workout_plan_templates').update(head).eq('id', id);
+      if (e1 || e2) return fail((e1 ?? e2)!.message);
+    }
+    setBusy(false);
+    toast(plan ? 'Plan saved. Members who already have it keep their copy.' : `"${head.title}" is in the library`);
+    onSaved();
+  }
+
+  async function remove() {
+    if (!plan || !(await confirm({ title: `Delete "${plan.title}"?`, body: 'Members who already have it keep their copy.', action: 'Delete plan', danger: true }))) return;
+    const { error: e } = await supabase.from('workout_plan_templates').delete().eq('id', plan.id);
+    if (e) return setError(e.message);
+    toast('Plan deleted');
+    onSaved();
+  }
+
+  return (
+    <Modal title={plan ? 'Edit plan' : 'New workout plan'} onClose={onClose} className="wide">
+      <div className="stack" style={{ gap: 13 }}>
+        <div className="row">
+          <label className="field" style={{ flex: 3, minWidth: 220 }}>Name<input value={f.title} onChange={(e) => (setF({ ...f, title: e.target.value }), setError(null))} /></label>
+          <label className="field grow">Goal<select value={f.goal} onChange={(e) => setF({ ...f, goal: e.target.value as '' })}><option value="">Not set</option>{Object.entries(PROGRAMME_GOAL_LABELS).map(([k, v]) => <option key={k} value={k}>{v}</option>)}</select></label>
+          <label className="field grow">Level<select value={f.level} onChange={(e) => setF({ ...f, level: e.target.value as '' })}><option value="">Not set</option>{Object.entries(LEVELS).map(([k, v]) => <option key={k} value={k}>{v}</option>)}</select></label>
+        </div>
+        <label className="field">What it is (members read this)<textarea rows={2} value={f.description} onChange={(e) => setF({ ...f, description: e.target.value })} /></label>
+        <datalist id="plan-exercises">{labels.map((n) => <option key={n} value={n} />)}</datalist>
+        {!rows ? <Loading rows={4} /> : (
+          <div className="table-scroll" style={{ margin: 0, padding: 0 }}>
+            <table className="edit-table">
+              <thead><tr><th>Day</th><th>Exercise</th><th>Sets</th><th>Reps</th><th title="Reps left in the tank, from and to">RIR</th><th>Rest (s)</th><th title="One weight, or one per set: 40/50/60">Weight (kg)</th><th>Note</th><th /></tr></thead>
+              <tbody>
+                {rows.map((r, i) => (
+                  <tr key={r.key}>
+                    <td><select aria-label="Day" value={r.day} onChange={(e) => put(r.key, { day: e.target.value })} style={{ width: 118 }}><option value="">No day</option>{WEEK.map((d) => <option key={d} value={d}>{DAY_NAMES[d]}</option>)}</select></td>
+                    <td><input aria-label="Exercise" list="plan-exercises" value={r.exercise} onChange={(e) => put(r.key, { exercise: e.target.value })} style={{ width: 215, ...(r.exercise && names.size && !idOf(r) ? { borderColor: 'var(--red)' } : {}) }} /></td>
+                    <td><input aria-label="Sets" inputMode="numeric" value={r.sets} onChange={(e) => put(r.key, { sets: e.target.value })} style={{ width: 46 }} /></td>
+                    <td><input aria-label="Reps" value={r.reps} onChange={(e) => put(r.key, { reps: e.target.value })} style={{ width: 74 }} /></td>
+                    <td style={{ whiteSpace: 'nowrap' }}><input aria-label="Reps in reserve, from" inputMode="numeric" value={r.rirLow} onChange={(e) => put(r.key, { rirLow: e.target.value })} style={{ width: 38 }} /> <input aria-label="Reps in reserve, to" inputMode="numeric" value={r.rirHigh} onChange={(e) => put(r.key, { rirHigh: e.target.value })} style={{ width: 38 }} /></td>
+                    <td><input aria-label="Rest in seconds" inputMode="numeric" value={r.rest} onChange={(e) => put(r.key, { rest: e.target.value })} style={{ width: 56 }} /></td>
+                    <td><input aria-label="Weight" value={r.weight} onChange={(e) => put(r.key, { weight: e.target.value })} style={{ width: 92 }} /></td>
+                    <td><input aria-label="Note" value={r.notes} onChange={(e) => put(r.key, { notes: e.target.value })} style={{ width: 130 }} /></td>
+                    <td><div className="row-actions">
+                      <button className="btn ghost small" aria-label="Move up" disabled={i === 0} onClick={() => move(i, -1)}>↑</button>
+                      <button className="btn ghost small" aria-label="Move down" disabled={i === rows.length - 1} onClick={() => move(i, 1)}>↓</button>
+                      <button className="btn danger small" aria-label={`Remove ${r.exercise || 'row'}`} onClick={() => setRows(rows.filter((x) => x.key !== r.key))}><Icon name="close" size={14} /></button>
+                    </div></td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
           </div>
         )}
-
-        <div className="row" style={{ marginTop: 12, gap: 8, flexWrap: 'wrap' }}>
-          <input className="inline" style={{ flex: 1, minWidth: 200 }} placeholder="Search templates (e.g. PHUL, fat loss, home)" value={q} onChange={(e) => setQ(e.target.value)} />
-          <select className="inline" value={fGoal} onChange={(e) => setFGoal(e.target.value)}>
-            <option value="">All goals</option>
-            {(Object.keys(PROGRAMME_GOAL_LABELS) as ProgrammeGoal[]).map((g) => <option key={g} value={g}>{PROGRAMME_GOAL_LABELS[g]}</option>)}
-          </select>
-          <select className="inline" value={fLevel} onChange={(e) => setFLevel(e.target.value)}>
-            <option value="">All levels</option>
-            <option value="novice">Novice</option>
-            <option value="intermediate">Intermediate</option>
-            <option value="advanced">Advanced</option>
-          </select>
-          <select className="inline" value={fKind} onChange={(e) => setFKind(e.target.value as typeof fKind)}>
-            <option value="">Programmes + routines</option>
-            <option value="week">Weekly programmes</option>
-            <option value="session">Single-session routines</option>
-            <option value="member">In the member app</option>
-          </select>
-          <span className="muted">{shown.length} of {templates.length}</span>
-        </div>
-
-        <table style={{ marginTop: showBuilder ? 16 : 12 }}>
-          <tbody>
-            {shown.map((t) => (
-              <React.Fragment key={t.id}>
-                <tr>
-                  <td>
-                    <button className="linklike" onClick={() => togglePreview(t.id)}>
-                      {expandedId === t.id ? '▾ ' : '▸ '}{t.title}
-                    </button>
-                    {(t.level || t.days_per_week) && (
-                      <div className="row" style={{ gap: 6, marginTop: 4 }}>
-                        {t.level && <span className="badge dim">{t.level}</span>}
-                        {t.goal && <span className="badge dim">{PROGRAMME_GOAL_LABELS[t.goal] ?? t.goal}</span>}
-                        {t.days_per_week && <span className="badge dim">{t.days_per_week} days/wk</span>}
-                      </div>
-                    )}
-                  </td>
-                  <td className="muted">{t.exercise_count} exercise{t.exercise_count === 1 ? '' : 's'}</td>
-                  <td className="muted">{new Date(t.created_at).toLocaleDateString()}</td>
-                  <td style={{ textAlign: 'right', whiteSpace: 'nowrap' }}>
-                    <label className="muted" style={{ marginRight: 12, cursor: 'pointer' }} title="Show in the member app's Programmes carousel">
-                      <input type="checkbox" checked={t.member_visible} onChange={() => toggleVisible(t)} /> In member app
-                    </label>
-                    <button className="btn danger small" onClick={() => removeTemplate(t)}>Delete</button>
-                  </td>
-                </tr>
-                {expandedId === t.id && (
-                  <tr>
-                    <td colSpan={4} style={{ background: '#fafbfe' }}>
-                      {t.description && <p className="muted" style={{ margin: '2px 0 10px', maxWidth: 760 }}>{t.description}</p>}
-                      {preview.map((e, i) => (
-                        <React.Fragment key={i}>
-                          {/* Day heading whenever the weekday changes — a whole-week
-                              programme read as one flat list hides its split. */}
-                          {e.day != null && (i === 0 || preview[i - 1].day !== e.day) && (
-                            <div className="muted" style={{ fontWeight: 700, fontSize: 12, marginTop: i === 0 ? 0 : 10, textTransform: 'uppercase', letterSpacing: 0.6 }}>
-                              {DAY_NAMES[e.day]}
-                            </div>
-                          )}
-                          <div className="row" style={{ padding: '4px 0' }}>
-                            <span className="badge dim">{e.muscle_group}</span>
-                            <strong>{e.name}</strong>
-                            <span className="muted">
-                              {e.sets} × {e.reps}
-                              {e.weight != null ? ` @ ${e.weight} kg` : ''}
-                              {e.rir ? ` · ${e.rir}` : ''}
-                              {e.rest != null ? ` · rest ${e.rest}s` : ''}
-                            </span>
-                          </div>
-                          {e.notes && <div className="muted" style={{ fontSize: 12, margin: '-2px 0 4px 8px' }}>{e.notes}</div>}
-                        </React.Fragment>
-                      ))}
-                    </td>
-                  </tr>
-                )}
-              </React.Fragment>
-            ))}
-            {templates.length === 0 && (
-              <tr><td className="muted">No templates yet — create your first with “+ New template”.</td></tr>
-            )}
-            {templates.length > 0 && shown.length === 0 && (
-              <tr><td className="muted">No template matches these filters.</td></tr>
-            )}
-          </tbody>
-        </table>
-      </div>
-
-      {/* Bulk assign */}
-      <div className="card">
-        <h2>Assign to members</h2>
-        <label className="field" style={{ maxWidth: 420 }}>
-          Template
-          <select value={tplId} onChange={(e) => setTplId(e.target.value)}>
-            <option value="">— choose a template{shown.length < templates.length ? ` (${shown.length} match the filters above)` : ''} —</option>
-            {shown.map((t) => (
-              <option key={t.id} value={t.id}>{t.title} ({t.exercise_count} exercises)</option>
-            ))}
-          </select>
-        </label>
-        <div style={{ marginTop: 12 }}>
-          <MemberPicker clients={clients} checked={checked} onChange={setChecked} />
-        </div>
-        <div className="row" style={{ marginTop: 12 }}>
-          <div className="spacer" />
-          <button className="btn" disabled={assigning || !tplId || checked.size === 0} onClick={assign}>
-            {assigning ? 'Assigning…' : `Assign to ${checked.size || '…'} member${checked.size === 1 ? '' : 's'}`}
-          </button>
+        <div><button className="btn ghost small" disabled={!rows} onClick={() => setRows((all) => [...(all ?? []), blank(all?.[all.length - 1]?.day ?? '1')])}><Icon name="plus" size={14} />Add exercise</button></div>
+        {error && <div className="error-box" role="alert">{error}</div>}
+        <div className="row">
+          {plan && <button className="btn danger" onClick={remove}>Delete</button>}
+          <div className="spacer" /><button className="btn ghost" onClick={onClose}>Cancel</button><button className="btn" disabled={busy || !rows} onClick={save}>{busy ? 'Saving' : 'Save plan'}</button>
         </div>
       </div>
-
-      {/* Per-member management */}
-      <div className="card">
-        <h2>Manage a member's plans</h2>
-        <label className="field" style={{ maxWidth: 320 }}>
-          Member
-          <select value={memberId} onChange={(e) => setMemberId(e.target.value)}>
-            <option value="">— choose a member —</option>
-            {clients.map((c) => (
-              <option key={c.id} value={c.id}>{displayName(c)}</option>
-            ))}
-          </select>
-        </label>
-        {memberId && (
-          <table style={{ marginTop: 12 }}>
-            <tbody>
-              {memberPlans.map((p) => (
-                <tr key={p.id}>
-                  <td><strong>{p.title}</strong></td>
-                  <td className="muted">starts {p.starts_on}</td>
-                  <td>{p.coach_id ? <span className="badge dim">by coach</span> : <span className="badge ok">by admin</span>}</td>
-                  <td style={{ textAlign: 'right' }}>
-                    <button className="btn danger small" onClick={() => removePlan(p)}>Delete</button>
-                  </td>
-                </tr>
-              ))}
-              {memberPlans.length === 0 && <tr><td className="muted">No plans for this member yet.</td></tr>}
-            </tbody>
-          </table>
-        )}
-      </div>
-    </>
+    </Modal>
   );
 }

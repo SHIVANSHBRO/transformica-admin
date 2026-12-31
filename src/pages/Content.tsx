@@ -1,983 +1,391 @@
 import { useCallback, useEffect, useState } from 'react';
 import { supabase } from '../supabase';
-import { useToast } from '../App';
-import { Banner, Exercise, Recipe, Story, Video, youtubeIdFrom } from '../types';
+import { Banner, Story, Video, youtubeIdFrom } from '../types';
 import { Upload } from '../components/Upload';
+import { day } from '../lib/format';
+import { Icon } from '../ui/Icon';
+import { Empty, Loading, Modal, PageHead, Switch, Tabs, useConfirm, useToast } from '../ui/kit';
 
-// In-app destinations a banner can deep-link to (RootNavigator route names).
-const SCREENS = [
-  { value: 'Plans', label: 'Plans & pricing' },
-  { value: 'Supplements', label: 'Supplements store' },
-  { value: 'Videos', label: 'Videos library' },
-  { value: 'LiveClasses', label: 'Live classes' },
-  { value: 'Workouts', label: 'Workouts' },
-  { value: 'LearnHub', label: 'Learn (articles & quizzes)' },
-  { value: 'ExerciseLibrary', label: 'Exercise library' },
-  { value: 'RecipeLibrary', label: 'Recipe library' },
-  { value: 'Goal', label: 'My goal' },
-  { value: 'IntakeForm', label: 'Consultation form' },
-  { value: 'AashaChat', label: 'Aasha AI chat' },
-  { value: 'Nutrition', label: 'Nutrition' },
-  { value: 'DietPlan', label: 'My diet plan' },
-  { value: 'BodyMeasurements', label: 'Body measurements' },
-];
-
-const VIDEO_CATEGORIES = ['tutorial', 'workout', 'diet', 'motivation'] as const;
-const DIFFICULTIES = ['Beginner', 'Intermediate', 'Advanced'] as const;
+type Tab = 'banners' | 'stories' | 'videos' | 'tutorials';
 
 export function Content() {
+  const [tab, setTab] = useState<Tab>('banners');
   return (
     <>
-      <Tutorials />
-      <Banners />
-      <Stories />
-      <Recipes />
-      <Videos />
-      <Exercises />
+      <PageHead title="App content" sub="Banners, member stories, videos and the first-time tips" />
+      <Tabs value={tab} onChange={setTab} items={[{ key: 'banners', label: 'Banners' }, { key: 'stories', label: 'Member stories' }, { key: 'videos', label: 'Videos' }, { key: 'tutorials', label: 'First-time tips' }]} />
+      {tab === 'banners' ? <Banners /> : tab === 'stories' ? <Stories /> : tab === 'videos' ? <Videos /> : <Tutorials />}
     </>
   );
 }
 
-/* ---------------- Transformation stories ---------------- */
+/* ---------- shared by banners, stories and videos ---------- */
 
-const emptyStory = { name: '', age: '', headline: '', quote: '', beforeUrl: '', afterUrl: '', weeks: '' };
-
-function Stories() {
+function useList<T extends { id: string }>(table: string, orderBy: string, ascending = true) {
   const toast = useToast();
-  const [stories, setStories] = useState<Story[]>([]);
-  const [show, setShow] = useState(false);
-  const [editing, setEditing] = useState<Story | null>(null);
-  const [form, setForm] = useState(emptyStory);
-
-  const set = (key: keyof typeof emptyStory) => (value: string) => setForm((f) => ({ ...f, [key]: value }));
-
+  const confirm = useConfirm();
+  const [rows, setRows] = useState<T[] | null>(null);
+  const [error, setError] = useState<string | null>(null);
   const load = useCallback(async () => {
-    const { data } = await supabase.from('transformation_stories').select('*').order('sort_order').order('created_at');
-    setStories((data as Story[]) ?? []);
-  }, []);
+    const { data, error: e } = await supabase.from(table).select('*').order(orderBy, { ascending }).order('created_at');
+    setError(e?.message ?? null);
+    setRows((data as T[]) ?? []);
+  }, [table, orderBy, ascending]);
+  useEffect(() => void load(), [load]);
 
-  useEffect(() => {
-    load();
-  }, [load]);
-
-  function openNew() {
-    setEditing(null);
-    setForm(emptyStory);
-    setShow(true);
+  async function change(id: string, p: Partial<T>, said: string) {
+    const { error: e } = await supabase.from(table).update(p as never).eq('id', id);
+    if (e) return toast(e.message, 'error');
+    setRows((all) => all?.map((r) => (r.id === id ? { ...r, ...p } : r)) ?? null);
+    toast(said);
   }
-
-  function openEdit(s: Story) {
-    setEditing(s);
-    setForm({
-      name: s.name,
-      age: s.age != null ? String(s.age) : '',
-      headline: s.headline,
-      quote: s.quote ?? '',
-      beforeUrl: s.before_url,
-      afterUrl: s.after_url ?? '',
-      weeks: s.duration_weeks != null ? String(s.duration_weeks) : '',
-    });
-    setShow(true);
+  async function remove(id: string, name: string, said: string): Promise<boolean> {
+    if (!(await confirm({ title: `Delete ${name}?`, body: 'It disappears from the app.', action: 'Delete', danger: true }))) return false;
+    const { error: e } = await supabase.from(table).delete().eq('id', id);
+    if (e) return toast(e.message, 'error'), false;
+    toast(said);
+    await load();
+    return true;
   }
-
-  async function save() {
-    if (!form.name.trim()) return toast('Story needs the member’s first name', 'error');
-    if (!form.headline.trim()) return toast('Headline is the hook — e.g. “Lost 18 kg in 6 months”', 'error');
-    if (!form.beforeUrl.trim()) return toast('A transformation photo is required', 'error');
-    const row = {
-      name: form.name.trim(),
-      age: form.age.trim() === '' ? null : Number(form.age),
-      headline: form.headline.trim(),
-      quote: form.quote.trim() || null,
-      before_url: form.beforeUrl.trim(),
-      after_url: form.afterUrl.trim() || null,
-      duration_weeks: form.weeks.trim() === '' ? null : Number(form.weeks),
-    };
-    const { error } = editing
-      ? await supabase.from('transformation_stories').update(row).eq('id', editing.id)
-      : await supabase.from('transformation_stories').insert({ ...row, sort_order: stories.length });
-    if (error) return toast(error.message, 'error');
-    toast(editing ? 'Story updated' : 'Story published to the paywall');
-    setForm(emptyStory);
-    setEditing(null);
-    setShow(false);
+  /** Moves one up or down. Every row is numbered again, because old rows can share a number. */
+  async function move(i: number, by: -1 | 1) {
+    if (!rows?.[i + by]) return;
+    const next = [...rows];
+    [next[i], next[i + by]] = [next[i + by], next[i]];
+    setRows(next);
+    const results = await Promise.all(next.map((r, n) => ((r as unknown as { sort_order: number }).sort_order === n ? null : supabase.from(table).update({ sort_order: n }).eq('id', r.id))));
+    const bad = results.find((r) => r?.error);
+    if (bad?.error) toast(`The order was not saved: ${bad.error.message}`, 'error');
     await load();
   }
+  return { rows, error, load, change, remove, move };
+}
 
-  async function toggleActive(s: Story) {
-    const { error } = await supabase.from('transformation_stories').update({ active: !s.active }).eq('id', s.id);
-    if (error) return toast(error.message, 'error');
-    await load();
-  }
+const Order = ({ i, n, name, move }: { i: number; n: number; name: string; move: (i: number, by: -1 | 1) => void }) => (
+  <>
+    <button className="btn ghost small" aria-label={`Move ${name} up`} disabled={i === 0} onClick={() => move(i, -1)}>↑</button>
+    <button className="btn ghost small" aria-label={`Move ${name} down`} disabled={i === n - 1} onClick={() => move(i, 1)}>↓</button>
+  </>
+);
 
-  async function move(index: number, dir: -1 | 1) {
-    const other = index + dir;
-    if (other < 0 || other >= stories.length) return;
-    const a = stories[index];
-    const b = stories[other];
-    await Promise.all([
-      supabase.from('transformation_stories').update({ sort_order: other }).eq('id', a.id),
-      supabase.from('transformation_stories').update({ sort_order: index }).eq('id', b.id),
-    ]);
-    await load();
-  }
-
-  async function remove(s: Story) {
-    if (!window.confirm(`Delete ${s.name}'s story?`)) return;
-    const { error } = await supabase.from('transformation_stories').delete().eq('id', s.id);
-    if (error) return toast(error.message, 'error');
-    toast('Story deleted');
-    await load();
-  }
-
+function EditorFoot({ error, busy, action, onRemove, onClose }: { error: string | null; busy: boolean; action: string; onRemove?: () => void; onClose: () => void }) {
   return (
-    <div className="card">
+    <>
+      {error && <div className="error-box" role="alert">{error}</div>}
       <div className="row">
-        <h2 style={{ margin: 0 }}>Transformation stories</h2>
-        <span className="muted">“Our transformations” on Home + the Plans screen · one photo or a before/after pair · only members who consented in writing</span>
+        {onRemove && <button type="button" className="btn danger" onClick={onRemove}>Delete</button>}
         <div className="spacer" />
-        <button className="btn" onClick={() => (show ? setShow(false) : openNew())}>{show ? 'Close' : '+ New story'}</button>
+        <button type="button" className="btn ghost" onClick={onClose}>Cancel</button>
+        <button className="btn" disabled={busy}>{busy ? 'Saving' : action}</button>
       </div>
-
-      {show && (
-        <div style={{ marginTop: 14 }}>
-          <div className="row">
-            <label className="field">First name<input className="inline" style={{ width: 130 }} value={form.name} onChange={(e) => set('name')(e.target.value)} placeholder="Rohit" /></label>
-            <label className="field">Age (optional)<input className="inline" style={{ width: 90 }} type="number" min={18} max={100} value={form.age} onChange={(e) => set('age')(e.target.value)} placeholder="34" /></label>
-            <label className="field grow">Headline — the result<input value={form.headline} onChange={(e) => set('headline')(e.target.value)} placeholder="Lost 18 kg in 6 months" /></label>
-            <label className="field">Weeks (optional)<input className="inline" style={{ width: 90 }} type="number" min={1} value={form.weeks} onChange={(e) => set('weeks')(e.target.value)} placeholder="24" /></label>
-          </div>
-          <div className="row" style={{ marginTop: 10 }}>
-            <label className="field grow">
-              Photo <span className="muted">(shown in “Our transformations”)</span>
-              <div className="row" style={{ marginTop: 5 }}>
-                <input className="grow" value={form.beforeUrl} onChange={(e) => set('beforeUrl')(e.target.value)} placeholder="upload →" />
-                <Upload folder="stories" accept="image/*" onUploaded={set('beforeUrl')} />
-                {form.beforeUrl && <button type="button" className="btn ghost small" onClick={() => set('beforeUrl')('')}>Clear</button>}
-              </div>
-            </label>
-            <label className="field grow">
-              After photo <span className="muted">(optional — makes it a before → after)</span>
-              <div className="row" style={{ marginTop: 5 }}>
-                <input className="grow" value={form.afterUrl} onChange={(e) => set('afterUrl')(e.target.value)} placeholder="leave blank for a single image" />
-                <Upload folder="stories" accept="image/*" onUploaded={set('afterUrl')} />
-                {form.afterUrl && <button type="button" className="btn ghost small" onClick={() => set('afterUrl')('')}>Clear</button>}
-              </div>
-            </label>
-          </div>
-          {(form.beforeUrl || form.afterUrl) && (
-            <div className="row" style={{ marginTop: 8 }}>
-              {form.beforeUrl && <img src={form.beforeUrl} alt="before" style={{ height: 84, borderRadius: 9, border: '1px solid var(--hairline)' }} />}
-              {form.afterUrl && <img src={form.afterUrl} alt="after" style={{ height: 84, borderRadius: 9, border: '1px solid var(--hairline)' }} />}
-            </div>
-          )}
-          <label className="field" style={{ marginTop: 10 }}>
-            Quote — in the member’s own words (optional)
-            <textarea rows={2} value={form.quote} onChange={(e) => set('quote')(e.target.value)} placeholder="My coach checked in every single week. I never felt alone in this." />
-          </label>
-          <div className="row" style={{ marginTop: 10 }}>
-            <div className="spacer" />
-            <button className="btn" onClick={save}>{editing ? 'Save changes' : 'Publish story'}</button>
-          </div>
-        </div>
-      )}
-
-      <table style={{ marginTop: 12 }}>
-        <tbody>
-          {stories.map((s, i) => (
-            <tr key={s.id}>
-              <td>
-                <img src={s.before_url} alt="" style={{ width: 34, height: 46, objectFit: 'cover', borderRadius: 7, verticalAlign: 'middle', marginRight: s.after_url ? 4 : 10, border: '1px solid var(--hairline)' }} />
-                {s.after_url && <img src={s.after_url} alt="" style={{ width: 34, height: 46, objectFit: 'cover', borderRadius: 7, verticalAlign: 'middle', marginRight: 10, border: '1px solid var(--hairline)' }} />}
-                <strong>{s.name}</strong>{s.age != null ? <span className="muted">, {s.age}</span> : null}
-                <div className="muted">{s.headline}{s.duration_weeks ? ` · ${s.duration_weeks} weeks` : ''}</div>
-              </td>
-              <td>{s.active ? <span className="badge ok">live</span> : <span className="badge dim">hidden</span>}</td>
-              <td className="row" style={{ justifyContent: 'flex-end' }}>
-                <button className="btn ghost small" onClick={() => move(i, -1)} disabled={i === 0}>↑</button>
-                <button className="btn ghost small" onClick={() => move(i, 1)} disabled={i === stories.length - 1}>↓</button>
-                <button className="btn ghost small" onClick={() => toggleActive(s)}>{s.active ? 'Hide' : 'Show'}</button>
-                <button className="btn ghost small" onClick={() => openEdit(s)}>Edit</button>
-                <button className="btn danger small" onClick={() => remove(s)}>Delete</button>
-              </td>
-            </tr>
-          ))}
-          {stories.length === 0 && <tr><td className="muted">No stories yet — collect written consent, then publish your first transformation.</td></tr>}
-        </tbody>
-      </table>
-    </div>
+    </>
   );
 }
 
-/* ---------------- Recipes (Recipe of the week) ---------------- */
+/* ---------- banners ---------- */
 
-const emptyRecipe = { name: '', kcal: '', protein: '', carbs: '', fat: '', tag: '', prep: '', servings: '', ingredients: '', instructions: '', imageUrl: '', diet: '', tip: '' };
-
-function Recipes() {
-  const toast = useToast();
-  const [recipes, setRecipes] = useState<Recipe[]>([]);
-  const [show, setShow] = useState(false);
-  const [editing, setEditing] = useState<Recipe | null>(null);
-  const [form, setForm] = useState(emptyRecipe);
-
-  const set = (key: keyof typeof emptyRecipe) => (value: string) => setForm((f) => ({ ...f, [key]: value }));
-
-  const load = useCallback(async () => {
-    const { data } = await supabase
-      .from('recipes')
-      .select('*')
-      .order('featured', { ascending: false })
-      .order('name');
-    setRecipes((data as Recipe[]) ?? []);
-  }, []);
-
-  useEffect(() => {
-    load();
-  }, [load]);
-
-  function openNew() {
-    setEditing(null);
-    setForm(emptyRecipe);
-    setShow(true);
-  }
-
-  function openEdit(r: Recipe) {
-    setEditing(r);
-    setForm({
-      name: r.name,
-      kcal: String(r.kcal),
-      protein: String(r.protein_g),
-      carbs: r.carbs_g != null ? String(r.carbs_g) : '',
-      fat: r.fat_g != null ? String(r.fat_g) : '',
-      tag: r.tag ?? '',
-      prep: r.prep_time_min != null ? String(r.prep_time_min) : '',
-      servings: r.servings != null ? String(r.servings) : '',
-      ingredients: (r.ingredients ?? []).join('\n'),
-      instructions: r.instructions ?? '',
-      imageUrl: r.image_url ?? '',
-      diet: r.diet_type ?? '',
-      tip: r.tip ?? '',
-    });
-    setShow(true);
-  }
-
-  async function save() {
-    const kcal = Number(form.kcal);
-    const protein = Number(form.protein);
-    if (!form.name.trim()) return toast('Recipe needs a name', 'error');
-    if (!Number.isFinite(kcal) || kcal <= 0) return toast('Calories must be a positive number', 'error');
-    if (!Number.isFinite(protein) || protein < 0) return toast('Protein must be a number (grams)', 'error');
-    if (!form.diet) return toast('Pick Veg, Vegan, Egg or Non-veg, so members can filter for it', 'error');
-    const row = {
-      name: form.name.trim(),
-      kcal,
-      protein_g: protein,
-      carbs_g: form.carbs.trim() === '' ? null : Number(form.carbs),
-      fat_g: form.fat.trim() === '' ? null : Number(form.fat),
-      tag: form.tag.trim() || null,
-      prep_time_min: form.prep.trim() === '' ? null : Number(form.prep),
-      servings: form.servings.trim() === '' ? null : Number(form.servings),
-      diet_type: form.diet,
-      tip: form.tip.trim() || null,
-      ingredients: (() => {
-        const list = form.ingredients.split('\n').map((s) => s.trim()).filter(Boolean);
-        return list.length ? list : null;
-      })(),
-      instructions: form.instructions.trim() || null,
-      image_url: form.imageUrl.trim() || null,
-    };
-    const { error } = editing
-      ? await supabase.from('recipes').update(row).eq('id', editing.id)
-      : await supabase.from('recipes').insert(row);
-    if (error) return toast(error.message, 'error');
-    toast(editing ? 'Recipe updated' : 'Recipe added');
-    setForm(emptyRecipe);
-    setEditing(null);
-    setShow(false);
-    await load();
-  }
-
-  async function toggleFeatured(r: Recipe) {
-    const { error } = await supabase.from('recipes').update({ featured: !r.featured }).eq('id', r.id);
-    if (error) return toast(error.message, 'error');
-    toast(r.featured ? 'Removed from Recipe of the week' : 'Now showing in Recipe of the week');
-    await load();
-  }
-
-  async function remove(r: Recipe) {
-    if (!window.confirm(`Delete recipe "${r.name}"?`)) return;
-    const { error } = await supabase.from('recipes').delete().eq('id', r.id);
-    if (error) return toast(error.message, 'error');
-    toast('Recipe deleted');
-    await load();
-  }
-
-  const featuredCount = recipes.filter((r) => r.featured).length;
-
-  return (
-    <div className="card">
-      <div className="row">
-        <h2 style={{ margin: 0 }}>Recipe of the week</h2>
-        <span className="muted">{featuredCount} featured — ★ recipes show on the member home screen</span>
-        <div className="spacer" />
-        <button className="btn" onClick={() => (show ? setShow(false) : openNew())}>{show ? 'Close' : '+ New recipe'}</button>
-      </div>
-
-      {show && (
-        <div style={{ marginTop: 14 }}>
-          <div className="row">
-            <label className="field grow">Name<input value={form.name} onChange={(e) => set('name')(e.target.value)} placeholder="Paneer bhurji protein bowl" /></label>
-            <label className="field">Tag (optional)<input className="inline" style={{ width: 130 }} value={form.tag} onChange={(e) => set('tag')(e.target.value)} placeholder="High protein" /></label>
-          </div>
-          <div className="row" style={{ marginTop: 10 }}>
-            <label className="field">Calories<input className="inline" style={{ width: 90 }} type="number" min={1} value={form.kcal} onChange={(e) => set('kcal')(e.target.value)} placeholder="420" /></label>
-            <label className="field">Protein (g)<input className="inline" style={{ width: 90 }} type="number" min={0} value={form.protein} onChange={(e) => set('protein')(e.target.value)} placeholder="32" /></label>
-            <label className="field">Carbs (g, optional)<input className="inline" style={{ width: 110 }} type="number" min={0} value={form.carbs} onChange={(e) => set('carbs')(e.target.value)} placeholder="28" /></label>
-            <label className="field">Fat (g, optional)<input className="inline" style={{ width: 100 }} type="number" min={0} value={form.fat} onChange={(e) => set('fat')(e.target.value)} placeholder="18" /></label>
-            <label className="field grow">
-              Photo (optional)
-              <div className="row" style={{ marginTop: 5 }}>
-                <input className="grow" value={form.imageUrl} onChange={(e) => set('imageUrl')(e.target.value)} placeholder="https://…/dish.jpg or upload →" />
-                <Upload folder="recipes" accept="image/*" onUploaded={set('imageUrl')} />
-                {form.imageUrl && <button type="button" className="btn ghost small" onClick={() => set('imageUrl')('')}>Clear</button>}
-              </div>
-            </label>
-          </div>
-          {form.imageUrl && <img src={form.imageUrl} alt="" style={{ height: 64, borderRadius: 9, marginTop: 8, border: '1px solid var(--hairline)' }} />}
-          <div className="row" style={{ marginTop: 10 }}>
-            <label className="field">Prep + cook (min)<input className="inline" style={{ width: 120 }} type="number" min={0} value={form.prep} onChange={(e) => set('prep')(e.target.value)} placeholder="20" /></label>
-            <label className="field">Servings<input className="inline" style={{ width: 100 }} type="number" min={1} value={form.servings} onChange={(e) => set('servings')(e.target.value)} placeholder="2" /></label>
-            <label className="field">
-              Diet
-              <select className="inline" style={{ width: 120 }} value={form.diet} onChange={(e) => set('diet')(e.target.value)}>
-                <option value="">Pick one</option>
-                <option value="veg">Veg</option>
-                <option value="vegan">Vegan</option>
-                <option value="egg">Egg</option>
-                <option value="non_veg">Non-veg</option>
-              </select>
-            </label>
-            <span className="muted" style={{ alignSelf: 'flex-end', paddingBottom: 8 }}>Macros above are stated PER SERVING.</span>
-          </div>
-          <label className="field" style={{ marginTop: 10 }}>
-            Ingredients — one per line
-            <textarea rows={5} value={form.ingredients} onChange={(e) => set('ingredients')(e.target.value)} placeholder={'150 g paneer, crumbled\n1 onion, finely chopped\n1 tomato, chopped\n2 phulkas'} />
-          </label>
-          <label className="field" style={{ marginTop: 10 }}>
-            Method — one step per line
-            <textarea rows={5} value={form.instructions} onChange={(e) => set('instructions')(e.target.value)} placeholder={'Crumble 150 g paneer…\nSauté onion, tomato & spices…\nServe with 2 phulkas.'} />
-          </label>
-          <label className="field" style={{ marginTop: 10 }}>
-            Tip (optional)
-            <textarea rows={2} value={form.tip} onChange={(e) => set('tip')(e.target.value)} placeholder="Add the paneer last, or it turns rubbery." />
-          </label>
-          <div className="row" style={{ marginTop: 10 }}>
-            <div className="spacer" />
-            <button className="btn" onClick={save}>{editing ? 'Save changes' : 'Add recipe'}</button>
-          </div>
-        </div>
-      )}
-
-      <table style={{ marginTop: 12 }}>
-        <tbody>
-          {recipes.map((r) => (
-            <tr key={r.id}>
-              <td>
-                {r.image_url
-                  ? <img src={r.image_url} alt="" style={{ width: 42, height: 42, objectFit: 'cover', borderRadius: 9, verticalAlign: 'middle', marginRight: 10, border: '1px solid var(--hairline)' }} />
-                  : <span style={{ display: 'inline-block', width: 42, height: 42, borderRadius: 9, verticalAlign: 'middle', marginRight: 10, background: 'linear-gradient(120deg, #17C07A, #4DD8A8)' }} />}
-                <strong>{r.name}</strong>
-                <div className="muted">{r.kcal} kcal · {r.protein_g} g protein{r.tag ? ` · ${r.tag}` : ''}</div>
-              </td>
-              <td>{r.featured ? <span className="badge ok">★ featured</span> : <span className="badge dim">library only</span>}</td>
-              <td className="row" style={{ justifyContent: 'flex-end' }}>
-                <button className="btn ghost small" onClick={() => toggleFeatured(r)}>{r.featured ? 'Unfeature' : '★ Feature'}</button>
-                <button className="btn ghost small" onClick={() => openEdit(r)}>Edit</button>
-                <button className="btn danger small" onClick={() => remove(r)}>Delete</button>
-              </td>
-            </tr>
-          ))}
-          {recipes.length === 0 && <tr><td className="muted">No recipes yet — add one above and ★ feature it.</td></tr>}
-        </tbody>
-      </table>
-    </div>
-  );
-}
-
-/* ---------------- Banners ---------------- */
-
-function Banners() {
-  const toast = useToast();
-  const [banners, setBanners] = useState<Banner[]>([]);
-  const [show, setShow] = useState(false);
-  const [title, setTitle] = useState('');
-  const [subtitle, setSubtitle] = useState('');
-  const [imageUrl, setImageUrl] = useState('');
-  const [colorStart, setColorStart] = useState('#2E5CF6');
-  const [colorEnd, setColorEnd] = useState('#17C07A');
-  const [linkType, setLinkType] = useState<Banner['link_type']>('none');
-  const [linkValue, setLinkValue] = useState('');
-
-  const load = useCallback(async () => {
-    const { data } = await supabase.from('banners').select('*').order('sort_order').order('created_at');
-    const rows = (data as Banner[]) ?? [];
-    // Legacy rows can share sort_order (older inserts all defaulted to 0),
-    // which makes the ↑/↓ swap unstable. Normalise to a strict 0..n-1 sequence
-    // once, so index-based swaps always produce distinct, correct positions.
-    const needsNormalise = rows.some((b, i) => b.sort_order !== i);
-    if (needsNormalise && rows.length > 0) {
-      await Promise.all(
-        rows.map((b, i) => (b.sort_order === i ? null : supabase.from('banners').update({ sort_order: i }).eq('id', b.id)))
-      );
-      setBanners(rows.map((b, i) => ({ ...b, sort_order: i })));
-      return;
-    }
-    setBanners(rows);
-  }, []);
-
-  useEffect(() => {
-    load();
-  }, [load]);
-
-  async function add() {
-    if (!title.trim()) return toast('Banner needs a title', 'error');
-    if (linkType !== 'none' && !linkValue.trim()) return toast('Pick where the banner should link to', 'error');
-    const { error } = await supabase.from('banners').insert({
-      title: title.trim(),
-      subtitle: subtitle.trim() || null,
-      image_url: imageUrl.trim() || null,
-      color_start: colorStart,
-      color_end: colorEnd,
-      link_type: linkType,
-      link_value: linkType === 'none' ? null : linkValue.trim(),
-      sort_order: banners.length,
-    });
-    if (error) return toast(error.message, 'error');
-    toast('Banner is live on the home screen');
-    setTitle(''); setSubtitle(''); setImageUrl(''); setLinkType('none'); setLinkValue('');
-    setShow(false);
-    await load();
-  }
-
-  async function toggleActive(b: Banner) {
-    const { error } = await supabase.from('banners').update({ active: !b.active }).eq('id', b.id);
-    if (error) return toast(error.message, 'error');
-    await load();
-  }
-
-  async function move(index: number, dir: -1 | 1) {
-    const other = index + dir;
-    if (other < 0 || other >= banners.length) return;
-    const a = banners[index];
-    const b = banners[other];
-    await Promise.all([
-      supabase.from('banners').update({ sort_order: other }).eq('id', a.id),
-      supabase.from('banners').update({ sort_order: index }).eq('id', b.id),
-    ]);
-    await load();
-  }
-
-  async function remove(b: Banner) {
-    if (!window.confirm(`Delete banner "${b.title}"?`)) return;
-    const { error } = await supabase.from('banners').delete().eq('id', b.id);
-    if (error) return toast(error.message, 'error');
-    toast('Banner deleted');
-    await load();
-  }
-
-  return (
-    <div className="card">
-      <div className="row">
-        <h2 style={{ margin: 0 }}>Promo banners</h2>
-        <span className="muted">shown on the app's Discover page</span>
-        <span className="muted">promos & motivation · auto-slide in the app</span>
-        <div className="spacer" />
-        <button className="btn" onClick={() => setShow((v) => !v)}>{show ? 'Close' : '+ New banner'}</button>
-      </div>
-
-      {show && (
-        <div style={{ marginTop: 14 }}>
-          <div className="row">
-            <label className="field grow">Title<input value={title} onChange={(e) => setTitle(e.target.value)} placeholder="Diwali offer — 20% off Pro Max 🎉" /></label>
-            <label className="field grow">Subtitle (optional)<input value={subtitle} onChange={(e) => setSubtitle(e.target.value)} placeholder="Ends Sunday. Tap to upgrade." /></label>
-          </div>
-          <div className="row" style={{ marginTop: 10 }}>
-            <label className="field grow">
-              Image (optional — otherwise gradient)
-              <div className="row" style={{ marginTop: 5 }}>
-                <input className="grow" value={imageUrl} onChange={(e) => setImageUrl(e.target.value)} placeholder="https://…/banner.jpg or upload →" />
-                <Upload folder="banners" accept="image/*" onUploaded={setImageUrl} />
-                {imageUrl && <button type="button" className="btn ghost small" onClick={() => setImageUrl('')}>Clear</button>}
-              </div>
-            </label>
-            <label className="field">Gradient from<input type="color" className="inline" style={{ width: 52, height: 38, padding: 3 }} value={colorStart} onChange={(e) => setColorStart(e.target.value)} /></label>
-            <label className="field">to<input type="color" className="inline" style={{ width: 52, height: 38, padding: 3 }} value={colorEnd} onChange={(e) => setColorEnd(e.target.value)} /></label>
-          </div>
-          {imageUrl && <img src={imageUrl} alt="" style={{ height: 54, borderRadius: 9, marginTop: 8, border: '1px solid var(--hairline)' }} />}
-          <div className="row" style={{ marginTop: 10 }}>
-            <label className="field">
-              Tap action
-              <select className="inline" value={linkType} onChange={(e) => { setLinkType(e.target.value as Banner['link_type']); setLinkValue(''); }}>
-                <option value="none">Nothing (display only)</option>
-                <option value="screen">Open an app screen</option>
-                <option value="url">Open a web link</option>
-              </select>
-            </label>
-            {linkType === 'screen' && (
-              <label className="field grow">
-                Screen
-                <select value={linkValue} onChange={(e) => setLinkValue(e.target.value)}>
-                  <option value="">— choose a screen —</option>
-                  {SCREENS.map((s) => <option key={s.value} value={s.value}>{s.label}</option>)}
-                </select>
-              </label>
-            )}
-            {linkType === 'url' && (
-              <label className="field grow">Web link<input value={linkValue} onChange={(e) => setLinkValue(e.target.value)} placeholder="https://wa.me/91XXXXXXXXXX" /></label>
-            )}
-            <button className="btn" style={{ alignSelf: 'flex-end' }} onClick={add}>Publish banner</button>
-          </div>
-        </div>
-      )}
-
-      <table style={{ marginTop: 12 }}>
-        <tbody>
-          {banners.map((b, i) => (
-            <tr key={b.id}>
-              <td>
-                <div style={{
-                  display: 'inline-block', width: 46, height: 26, borderRadius: 7, verticalAlign: 'middle', marginRight: 10,
-                  background: b.image_url ? `center/cover url(${b.image_url})` : `linear-gradient(120deg, ${b.color_start}, ${b.color_end})`,
-                }} />
-                <strong>{b.title}</strong>
-                {b.subtitle && <div className="muted">{b.subtitle}</div>}
-              </td>
-              <td className="muted">
-                {b.link_type === 'none' ? 'no link' : b.link_type === 'url' ? b.link_value : `→ ${SCREENS.find((s) => s.value === b.link_value)?.label ?? b.link_value}`}
-              </td>
-              <td>{b.active ? <span className="badge ok">live</span> : <span className="badge dim">hidden</span>}</td>
-              <td className="row" style={{ justifyContent: 'flex-end' }}>
-                <button className="btn ghost small" onClick={() => move(i, -1)} disabled={i === 0}>↑</button>
-                <button className="btn ghost small" onClick={() => move(i, 1)} disabled={i === banners.length - 1}>↓</button>
-                <button className="btn ghost small" onClick={() => toggleActive(b)}>{b.active ? 'Hide' : 'Show'}</button>
-                <button className="btn danger small" onClick={() => remove(b)}>Delete</button>
-              </td>
-            </tr>
-          ))}
-          {banners.length === 0 && <tr><td className="muted">No banners yet.</td></tr>}
-        </tbody>
-      </table>
-    </div>
-  );
-}
-
-/* ---------------- Videos ---------------- */
-
-function Videos() {
-  const toast = useToast();
-  const [videos, setVideos] = useState<Video[]>([]);
-  const [show, setShow] = useState(false);
-  const [title, setTitle] = useState('');
-  const [url, setUrl] = useState('');
-  const [category, setCategory] = useState<Video['category']>('workout');
-  const [description, setDescription] = useState('');
-
-  const load = useCallback(async () => {
-    const { data } = await supabase.from('videos').select('*').order('created_at', { ascending: false });
-    setVideos((data as Video[]) ?? []);
-  }, []);
-
-  useEffect(() => {
-    load();
-  }, [load]);
-
-  async function add() {
-    if (!title.trim()) return toast('Video needs a title', 'error');
-    const id = youtubeIdFrom(url);
-    if (!id) return toast('That does not look like a YouTube link', 'error');
-    const { error } = await supabase.from('videos').insert({
-      title: title.trim(),
-      youtube_url: url.trim(),
-      category,
-      description: description.trim() || null,
-    });
-    if (error) return toast(error.message, 'error');
-    toast('Video published to the app');
-    setTitle(''); setUrl(''); setDescription('');
-    setShow(false);
-    await load();
-  }
-
-  async function togglePublished(v: Video) {
-    const { error } = await supabase.from('videos').update({ published: !v.published }).eq('id', v.id);
-    if (error) return toast(error.message, 'error');
-    await load();
-  }
-
-  async function remove(v: Video) {
-    if (!window.confirm(`Delete video "${v.title}"?`)) return;
-    const { error } = await supabase.from('videos').delete().eq('id', v.id);
-    if (error) return toast(error.message, 'error');
-    toast('Video deleted');
-    await load();
-  }
-
-  return (
-    <div className="card">
-      <div className="row">
-        <h2 style={{ margin: 0 }}>Video library</h2>
-        <span className="muted">unlisted YouTube links play inside the app</span>
-        <div className="spacer" />
-        <button className="btn" onClick={() => setShow((v) => !v)}>{show ? 'Close' : '+ New video'}</button>
-      </div>
-
-      {show && (
-        <div style={{ marginTop: 14 }}>
-          <div className="row">
-            <label className="field grow">Title<input value={title} onChange={(e) => setTitle(e.target.value)} placeholder="Full-body dumbbell workout — 30 min" /></label>
-            <label className="field">
-              Category
-              <select className="inline" value={category} onChange={(e) => setCategory(e.target.value as Video['category'])}>
-                {VIDEO_CATEGORIES.map((c) => <option key={c} value={c}>{c}</option>)}
-              </select>
-            </label>
-          </div>
-          <div className="row" style={{ marginTop: 10 }}>
-            <label className="field grow">YouTube link (unlisted works)<input value={url} onChange={(e) => setUrl(e.target.value)} placeholder="https://youtu.be/…" /></label>
-          </div>
-          <label className="field" style={{ marginTop: 10 }}>Description (optional)<textarea rows={2} value={description} onChange={(e) => setDescription(e.target.value)} placeholder="What this video covers…" /></label>
-          <div className="row" style={{ marginTop: 10 }}>
-            <div className="spacer" />
-            <button className="btn" onClick={add}>Publish video</button>
-          </div>
-        </div>
-      )}
-
-      <table style={{ marginTop: 12 }}>
-        <tbody>
-          {videos.map((v) => {
-            const id = youtubeIdFrom(v.youtube_url);
-            return (
-              <tr key={v.id}>
-                <td>
-                  {id && <img src={`https://img.youtube.com/vi/${id}/default.jpg`} alt="" style={{ width: 64, borderRadius: 7, verticalAlign: 'middle', marginRight: 10 }} />}
-                  <strong>{v.title}</strong>
-                </td>
-                <td><span className="badge dim">{v.category}</span></td>
-                <td>{v.published ? <span className="badge ok">live</span> : <span className="badge dim">hidden</span>}</td>
-                <td className="muted">{new Date(v.created_at).toLocaleDateString()}</td>
-                <td className="row" style={{ justifyContent: 'flex-end' }}>
-                  <button className="btn ghost small" onClick={() => togglePublished(v)}>{v.published ? 'Hide' : 'Show'}</button>
-                  <button className="btn danger small" onClick={() => remove(v)}>Delete</button>
-                </td>
-              </tr>
-            );
-          })}
-          {videos.length === 0 && <tr><td className="muted">No videos yet.</td></tr>}
-        </tbody>
-      </table>
-    </div>
-  );
-}
-
-/* ---------------- Feature tutorials ---------------- */
-
-// The sheet a member sees the FIRST time they open each feature (0095). The app
-// has built-in text steps; what you save here replaces them, and a YouTube
-// link adds the 30-second clip. Keys must match app/src/lib/tutorials.ts.
-const TUTORIAL_FEATURES: { key: string; label: string }[] = [
-  { key: 'food_snap', label: 'Food Snap (photo meal logging)' },
-  { key: 'nutrition', label: 'Nutrition' },
-  { key: 'water', label: 'Water' },
-  { key: 'energy', label: 'Energy (BMR & TDEE)' },
-  { key: 'workout_session', label: 'Workout session' },
-  { key: 'form_check', label: 'Form check' },
-  { key: 'challenges', label: 'Challenges' },
-  { key: 'steps', label: 'Steps & walking' },
-  { key: 'lab_reports', label: 'Blood reports' },
-  { key: 'aasha', label: 'Aasha AI chat' },
+// In-app places a banner can open (RootNavigator route names).
+const SCREENS = [
+  ['Plans', 'Plans and prices'], ['Workouts', 'Workouts'], ['Nutrition', 'Nutrition'], ['DietPlan', 'My diet plan'], ['RecipeLibrary', 'Recipes and diet plans'], ['ExerciseLibrary', 'Exercise library'], ['LearnHub', 'Learn'], ['Videos', 'Videos'],
+  ['AashaChat', 'Chat with Aasha'], ['Goal', 'My goal'], ['BodyMeasurements', 'Measurements'], ['IntakeForm', 'Consultation form'], ['Supplements', 'Supplements store'], ['LiveClasses', 'Live classes'],
 ];
 
-type TutorialRow = { feature_key: string; title: string; youtube_url: string | null; steps: string[]; active: boolean };
-
-function Tutorials() {
-  const toast = useToast();
-  const [rows, setRows] = useState<Record<string, TutorialRow>>({});
-  const [missing, setMissing] = useState(false);
-  const [open, setOpen] = useState<string | null>(null);
-
-  const load = useCallback(async () => {
-    const { data, error } = await supabase.from('feature_tutorials').select('*');
-    if (error) {
-      setMissing(true);
-      return;
-    }
-    setMissing(false);
-    setRows(Object.fromEntries(((data as TutorialRow[]) ?? []).map((r) => [r.feature_key, r])));
-  }, []);
-
-  useEffect(() => {
-    load();
-  }, [load]);
-
-  const withVideo = Object.values(rows).filter((r) => r.youtube_url && r.active).length;
-
+function Banners() {
+  const list = useList<Banner>('banners', 'sort_order');
+  const [open, setOpen] = useState<Banner | 'new' | null>(null);
   return (
-    <div className="card">
-      <div className="row">
-        <h2 style={{ margin: 0 }}>Feature tutorials</h2>
-        <span className="muted">shown the first time a member opens each feature · {withVideo}/{TUTORIAL_FEATURES.length} have a video</span>
-      </div>
-      {missing ? (
-        <div className="error-box" style={{ marginTop: 10 }}>
-          Paste migration <code>0095_daily_habits_and_tutorials.sql</code> to edit tutorials. Until then the app shows its built-in text tips.
-        </div>
-      ) : (
-        <table style={{ marginTop: 12 }}>
+    <section className="card">
+      <div className="card-head"><h2>Banners</h2><span className="muted">They slide by on the Discover page</span><div className="spacer" /><button className="btn small" onClick={() => setOpen('new')}><Icon name="plus" size={14} />New banner</button></div>
+      {list.error && <div className="error-box">{list.error}</div>}
+      {!list.rows ? <Loading /> : list.rows.length === 0 ? <Empty icon="app" title="No banners">Members see no banner on Discover right now.</Empty> : (
+        <div className="table-scroll"><table>
+          <thead><tr><th>Banner</th><th>Opens</th><th>In the app</th><th /></tr></thead>
           <tbody>
-            {TUTORIAL_FEATURES.map((f) => {
-              const r = rows[f.key];
-              const vid = youtubeIdFrom(r?.youtube_url ?? '');
-              return (
-                <tr key={f.key}>
-                  <td style={{ width: '100%' }}>
-                    <div className="row">
-                      {vid ? (
-                        <img src={`https://img.youtube.com/vi/${vid}/default.jpg`} alt="" style={{ width: 56, borderRadius: 6 }} />
-                      ) : (
-                        <span className="badge dim">no video</span>
-                      )}
-                      <div>
-                        <strong>{f.label}</strong>
-                        <div className="muted">{r?.title ?? 'Built-in text tips'}</div>
-                      </div>
-                      <div className="spacer" />
-                      {r && !r.active && <span className="badge warn">off</span>}
-                      <button className="btn ghost small" onClick={() => setOpen(open === f.key ? null : f.key)}>{open === f.key ? 'Close' : 'Edit'}</button>
-                    </div>
-                    {open === f.key && (
-                      <TutorialEditor
-                        featureKey={f.key}
-                        row={r}
-                        onSaved={async () => {
-                          toast('Tutorial saved — members see it next time they open this feature fresh');
-                          setOpen(null);
-                          await load();
-                        }}
-                      />
-                    )}
-                  </td>
-                </tr>
-              );
-            })}
+            {list.rows.map((b, i) => (
+              <tr key={b.id}>
+                <td><div className="person"><span style={{ width: 64, height: 36, borderRadius: 7, flex: 'none', background: b.image_url ? `center/cover url("${b.image_url}")` : `linear-gradient(120deg, ${b.color_start}, ${b.color_end})` }} /><div><button className="linklike" onClick={() => setOpen(b)}>{b.title}</button><div className="muted">{b.subtitle}</div></div></div></td>
+                <td className="muted cell-ellipsis">{b.link_type === 'none' ? 'Nothing' : b.link_type === 'url' ? b.link_value : SCREENS.find((s) => s[0] === b.link_value)?.[1] ?? b.link_value}</td>
+                <td><Switch label={`Show ${b.title}`} on={b.active} onChange={(active) => list.change(b.id, { active }, active ? 'Banner is showing' : 'Banner is hidden')} /></td>
+                <td><div className="row-actions"><Order i={i} n={list.rows!.length} name={b.title} move={list.move} /><button className="btn ghost small" onClick={() => setOpen(b)}>Edit</button></div></td>
+              </tr>
+            ))}
           </tbody>
-        </table>
+        </table></div>
       )}
-    </div>
+      {open && <BannerEditor banner={open === 'new' ? null : open} next={list.rows?.length ?? 0} onClose={() => setOpen(null)} onSaved={() => (setOpen(null), void list.load())} onRemove={async (b) => (await list.remove(b.id, `"${b.title}"`, 'Banner deleted')) && setOpen(null)} />}
+    </section>
   );
 }
 
-function TutorialEditor({ featureKey, row, onSaved }: { featureKey: string; row?: TutorialRow; onSaved: () => void }) {
+function BannerEditor({ banner, next, onClose, onSaved, onRemove }: { banner: Banner | null; next: number; onClose: () => void; onSaved: () => void; onRemove: (b: Banner) => void }) {
   const toast = useToast();
-  const [title, setTitle] = useState(row?.title ?? '');
-  const [url, setUrl] = useState(row?.youtube_url ?? '');
-  const [steps, setSteps] = useState((row?.steps ?? []).join('\n'));
-  const [active, setActive] = useState(row?.active ?? true);
+  const [f, setF] = useState({ title: banner?.title ?? '', subtitle: banner?.subtitle ?? '', image: banner?.image_url ?? '', from: banner?.color_start ?? '#2e5cf6', to: banner?.color_end ?? '#17c07a', type: banner?.link_type ?? ('none' as Banner['link_type']), link: banner?.link_value ?? '' });
+  const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
+  const put = (p: Partial<typeof f>) => (setF((x) => ({ ...x, ...p })), setError(null));
 
-  async function save() {
-    if (!title.trim()) return toast('Give the tutorial a title', 'error');
-    if (url.trim() && !youtubeIdFrom(url)) return toast('That does not look like a YouTube link', 'error');
-    const list = steps.split('\n').map((s) => s.trim()).filter(Boolean);
-    if (list.length === 0) return toast('Add at least one step (one per line)', 'error');
+  async function save(e: React.FormEvent) {
+    e.preventDefault();
+    if (!f.title.trim()) return setError('Write what the banner says');
+    if (f.type === 'screen' && !f.link) return setError('Pick the page it opens');
+    if (f.type === 'url' && !/^https?:\/\/\S+$/.test(f.link.trim())) return setError('The web link should start with https://');
+    const row = { title: f.title.trim(), subtitle: f.subtitle.trim() || null, image_url: f.image || null, color_start: f.from, color_end: f.to, link_type: f.type, link_value: f.type === 'none' ? null : f.link.trim() };
     setBusy(true);
-    const { error } = await supabase.from('feature_tutorials').upsert(
-      { feature_key: featureKey, title: title.trim(), youtube_url: url.trim() || null, steps: list, active, updated_at: new Date().toISOString() },
-      { onConflict: 'feature_key' }
-    );
+    const { error: e2 } = banner ? await supabase.from('banners').update(row).eq('id', banner.id) : await supabase.from('banners').insert({ ...row, sort_order: next });
     setBusy(false);
-    if (error) return toast(error.message, 'error');
+    if (e2) return setError(e2.message);
+    toast(banner ? 'Banner saved' : 'Banner is in the app');
     onSaved();
   }
 
   return (
-    <div style={{ marginTop: 12 }}>
-      <div className="row">
-        <label className="field grow">Title<input value={title} onChange={(e) => setTitle(e.target.value)} placeholder="Log a meal in 5 seconds" /></label>
-        <label className="field">
-          Show it
-          <select className="inline" value={active ? 'on' : 'off'} onChange={(e) => setActive(e.target.value === 'on')}>
-            <option value="on">On</option>
-            <option value="off">Off</option>
-          </select>
-        </label>
-      </div>
-      <label className="field" style={{ marginTop: 10 }}>30-second clip — YouTube link (unlisted works)<input value={url} onChange={(e) => setUrl(e.target.value)} placeholder="https://youtu.be/… (leave empty for text only)" /></label>
-      <label className="field" style={{ marginTop: 10 }}>Steps — one per line, 2 to 4 is ideal<textarea rows={4} value={steps} onChange={(e) => setSteps(e.target.value)} /></label>
-      <div className="row" style={{ marginTop: 10 }}>
-        <div className="spacer" />
-        <button className="btn" disabled={busy} onClick={save}>{busy ? 'Saving…' : 'Save tutorial'}</button>
-      </div>
-    </div>
+    <Modal title={banner ? 'Edit banner' : 'New banner'} onClose={onClose}>
+      <form className="stack" style={{ gap: 14 }} onSubmit={save}>
+        <div style={{ borderRadius: 14, minHeight: 104, padding: 16, color: '#fff', display: 'flex', flexDirection: 'column', justifyContent: 'flex-end', background: f.image ? `center/cover url("${f.image}")` : `linear-gradient(120deg, ${f.from}, ${f.to})` }}>
+          <strong style={{ fontSize: 17 }}>{f.title || 'What the banner says'}</strong><span>{f.subtitle}</span>
+        </div>
+        <label className="field">Title<input value={f.title} onChange={(e) => put({ title: e.target.value })} /></label>
+        <label className="field">Second line (optional)<input value={f.subtitle} onChange={(e) => put({ subtitle: e.target.value })} /></label>
+        <div className="row">
+          <Upload folder="banners" accept="image/*" label={f.image ? 'Change picture' : 'Use a picture'} onUploaded={(image) => put({ image })} />
+          {f.image ? <button type="button" className="btn ghost small" onClick={() => put({ image: '' })}>Remove picture</button> : (
+            <><label className="muted">or colours <input type="color" className="inline" aria-label="First colour" style={{ width: 46 }} value={f.from} onChange={(e) => put({ from: e.target.value })} /></label><input type="color" className="inline" aria-label="Second colour" style={{ width: 46 }} value={f.to} onChange={(e) => put({ to: e.target.value })} /></>
+          )}
+        </div>
+        <div className="row">
+          <label className="field grow">When tapped<select value={f.type} onChange={(e) => put({ type: e.target.value as Banner['link_type'], link: '' })}><option value="none">Nothing happens</option><option value="screen">Open a page in the app</option><option value="url">Open a web link</option></select></label>
+          {f.type === 'screen' && <label className="field grow">Page<select value={f.link} onChange={(e) => put({ link: e.target.value })}><option value="">Pick a page</option>{SCREENS.map(([k, v]) => <option key={k} value={k}>{v}</option>)}</select></label>}
+          {f.type === 'url' && <label className="field grow">Web link<input type="url" placeholder="https://" value={f.link} onChange={(e) => put({ link: e.target.value })} /></label>}
+        </div>
+        <EditorFoot error={error} busy={busy} action={banner ? 'Save banner' : 'Add banner'} onRemove={banner ? () => onRemove(banner) : undefined} onClose={onClose} />
+      </form>
+    </Modal>
   );
 }
 
-/* ---------------- Exercises ---------------- */
+/* ---------- member stories ---------- */
 
-function Exercises() {
+function Stories() {
+  const list = useList<Story>('transformation_stories', 'sort_order');
+  const [open, setOpen] = useState<Story | 'new' | null>(null);
+  return (
+    <section className="card">
+      <div className="card-head"><h2>Member stories</h2><span className="muted">On Discover and on the Plans page. Only people who agreed in writing.</span><div className="spacer" /><button className="btn small" onClick={() => setOpen('new')}><Icon name="plus" size={14} />New story</button></div>
+      {list.error && <div className="error-box">{list.error}</div>}
+      {!list.rows ? <Loading /> : list.rows.length === 0 ? <Empty icon="feedback" title="No stories">Get the member's written yes first, then add their story here.</Empty> : (
+        <div className="table-scroll"><table>
+          <thead><tr><th>Member</th><th>Result</th><th>In the app</th><th /></tr></thead>
+          <tbody>
+            {list.rows.map((s, i) => (
+              <tr key={s.id}>
+                <td><div className="person"><span className="row" style={{ gap: 4, flexWrap: 'nowrap' }}>{[s.before_url, s.after_url].filter(Boolean).map((u) => <img key={u} src={u!} alt="" style={{ width: 38, height: 50, objectFit: 'cover', borderRadius: 7 }} />)}</span><button className="linklike" onClick={() => setOpen(s)}>{s.name}{s.age != null && `, ${s.age}`}</button></div></td>
+                <td>{s.headline}<div className="muted">{s.duration_weeks ? `${s.duration_weeks} weeks` : ''}</div></td>
+                <td><Switch label={`Show ${s.name}'s story`} on={s.active} onChange={(active) => list.change(s.id, { active }, active ? 'Story is showing' : 'Story is hidden')} /></td>
+                <td><div className="row-actions"><Order i={i} n={list.rows!.length} name={s.name} move={list.move} /><button className="btn ghost small" onClick={() => setOpen(s)}>Edit</button></div></td>
+              </tr>
+            ))}
+          </tbody>
+        </table></div>
+      )}
+      {open && <StoryEditor story={open === 'new' ? null : open} next={list.rows?.length ?? 0} onClose={() => setOpen(null)} onSaved={() => (setOpen(null), void list.load())} onRemove={async (s) => (await list.remove(s.id, `${s.name}'s story`, 'Story deleted')) && setOpen(null)} />}
+    </section>
+  );
+}
+
+function StoryEditor({ story, next, onClose, onSaved, onRemove }: { story: Story | null; next: number; onClose: () => void; onSaved: () => void; onRemove: (s: Story) => void }) {
   const toast = useToast();
-  const [exercises, setExercises] = useState<Exercise[]>([]);
-  const [groups, setGroups] = useState<string[]>([]);
-  const [search, setSearch] = useState('');
-  const [show, setShow] = useState(false);
+  const [f, setF] = useState({ name: story?.name ?? '', age: story?.age != null ? String(story.age) : '', headline: story?.headline ?? '', quote: story?.quote ?? '', before: story?.before_url ?? '', after: story?.after_url ?? '', weeks: story?.duration_weeks != null ? String(story.duration_weeks) : '', agreed: !!story });
+  const [error, setError] = useState<string | null>(null);
+  const [busy, setBusy] = useState(false);
+  const put = (p: Partial<typeof f>) => (setF((x) => ({ ...x, ...p })), setError(null));
 
-  const [name, setName] = useState('');
-  const [group, setGroup] = useState('');
-  const [equipment, setEquipment] = useState('');
-  const [difficulty, setDifficulty] = useState<(typeof DIFFICULTIES)[number]>('Beginner');
-  const [compound, setCompound] = useState(false);
-  const [videoUrl, setVideoUrl] = useState('');
-  const [gifUrl, setGifUrl] = useState('');
-  const [instructions, setInstructions] = useState('');
-
-  const load = useCallback(async () => {
-    const { data } = await supabase
-      .from('exercises')
-      .select('id, name, muscle_group, is_compound, equipment, difficulty, video_url, gif_url')
-      .order('muscle_group')
-      .order('name');
-    const list = (data as Exercise[]) ?? [];
-    setExercises(list);
-    setGroups(Array.from(new Set(list.map((e) => e.muscle_group))).sort());
-  }, []);
-
-  useEffect(() => {
-    load();
-  }, [load]);
-
-  async function add() {
-    if (!name.trim() || !group.trim() || !equipment.trim()) {
-      return toast('Need at least a name, muscle group and equipment', 'error');
-    }
-    if (videoUrl.trim() && !youtubeIdFrom(videoUrl)) {
-      return toast('The video link does not look like a YouTube link', 'error');
-    }
-    const { error } = await supabase.from('exercises').insert({
-      name: name.trim(),
-      muscle_group: group.trim(),
-      equipment: equipment.trim(),
-      difficulty,
-      is_compound: compound,
-      video_url: videoUrl.trim() || null,
-      gif_url: gifUrl.trim() || null,
-      instructions: instructions.trim() || null,
-    });
-    if (error) return toast(error.message, 'error');
-    toast('Exercise added to the library');
-    setName(''); setEquipment(''); setVideoUrl(''); setGifUrl(''); setInstructions(''); setCompound(false);
-    setShow(false);
-    await load();
+  async function save(e: React.FormEvent) {
+    e.preventDefault();
+    const whole = (v: string) => (v.trim() === '' ? null : /^\d+$/.test(v.trim()) ? Number(v) : NaN);
+    const [age, weeks] = [whole(f.age), whole(f.weeks)];
+    if (!f.name.trim()) return setError('Enter the member\'s first name');
+    if (!f.headline.trim()) return setError('Write the result, like "Lost 18 kg in 6 months"');
+    if (!f.before) return setError('Upload a photo');
+    if (Number.isNaN(age) || Number.isNaN(weeks)) return setError('Age and weeks should be whole numbers');
+    if (!f.agreed) return setError('Tick the box once the member has agreed in writing');
+    const row = { name: f.name.trim(), age, headline: f.headline.trim(), quote: f.quote.trim() || null, before_url: f.before, after_url: f.after || null, duration_weeks: weeks };
+    setBusy(true);
+    const { error: e2 } = story ? await supabase.from('transformation_stories').update(row).eq('id', story.id) : await supabase.from('transformation_stories').insert({ ...row, sort_order: next });
+    setBusy(false);
+    if (e2) return setError(e2.message);
+    toast(story ? 'Story saved' : 'Story is in the app');
+    onSaved();
   }
-
-  async function setVideo(ex: Exercise) {
-    const url = window.prompt(`YouTube link for "${ex.name}" (leave empty to remove):`, ex.video_url ?? '');
-    if (url === null) return;
-    if (url.trim() && !youtubeIdFrom(url)) return toast('Not a valid YouTube link', 'error');
-    const { error } = await supabase.from('exercises').update({ video_url: url.trim() || null }).eq('id', ex.id);
-    if (error) return toast(error.message, 'error');
-    toast(url.trim() ? 'Form video attached' : 'Video removed');
-    await load();
-  }
-
-  async function saveGifUrl(ex: Exercise, url: string) {
-    const { error } = await supabase.from('exercises').update({ gif_url: url || null }).eq('id', ex.id);
-    if (error) return toast(error.message, 'error');
-    toast(url ? 'Movement GIF attached' : 'GIF removed');
-    await load();
-  }
-
-  const shown = exercises.filter((e) => {
-    const q = search.trim().toLowerCase();
-    return !q || e.name.toLowerCase().includes(q) || e.muscle_group.toLowerCase().includes(q);
-  });
+  const photo = (k: 'before' | 'after', label: string) => (
+    <div className="stack" style={{ width: 170 }}>
+      <div className="pic photo"><span className="plate" style={{ aspectRatio: '3 / 4' }}>{f[k] ? <img src={f[k]} alt="" /> : label}</span></div>
+      <div className="row"><Upload folder="stories" accept="image/*" label={f[k] ? 'Change' : 'Upload'} onUploaded={(u) => put({ [k]: u })} />{f[k] && <button type="button" className="btn ghost small" onClick={() => put({ [k]: '' })}>Remove</button>}</div>
+    </div>
+  );
 
   return (
-    <div className="card">
-      <div className="row">
-        <h2 style={{ margin: 0 }}>Exercise library</h2>
-        <span className="muted">{exercises.length} exercises · videos show on the exercise page in the app</span>
-        <div className="spacer" />
-        <button className="btn" onClick={() => setShow((v) => !v)}>{show ? 'Close' : '+ New exercise'}</button>
-      </div>
-
-      {show && (
-        <div style={{ marginTop: 14 }}>
-          <div className="row">
-            <label className="field grow">Name<input value={name} onChange={(e) => setName(e.target.value)} placeholder="Bulgarian split squat" /></label>
-            <label className="field">
-              Muscle group
-              <input className="inline" style={{ width: 150 }} list="muscle-groups" value={group} onChange={(e) => setGroup(e.target.value)} placeholder="Quads" />
-              <datalist id="muscle-groups">{groups.map((g) => <option key={g} value={g} />)}</datalist>
-            </label>
-            <label className="field">Equipment<input className="inline" style={{ width: 140 }} value={equipment} onChange={(e) => setEquipment(e.target.value)} placeholder="Dumbbell" /></label>
-            <label className="field">
-              Difficulty
-              <select className="inline" value={difficulty} onChange={(e) => setDifficulty(e.target.value as (typeof DIFFICULTIES)[number])}>
-                {DIFFICULTIES.map((d) => <option key={d} value={d}>{d}</option>)}
-              </select>
-            </label>
-          </div>
-          <div className="row" style={{ marginTop: 10 }}>
-            <label className="field grow">Form video — YouTube link (optional, shows at the bottom)<input value={videoUrl} onChange={(e) => setVideoUrl(e.target.value)} placeholder="https://youtu.be/…" /></label>
-            <label className="field grow">
-              Movement GIF (optional, shows at the top)
-              <div className="row" style={{ marginTop: 5 }}>
-                <input className="grow" value={gifUrl} onChange={(e) => setGifUrl(e.target.value)} placeholder="paste URL or upload →" />
-                <Upload folder="exercise-gifs" accept="image/gif,image/*" onUploaded={setGifUrl} />
-              </div>
-            </label>
-            <label className="row" style={{ gap: 6, cursor: 'pointer', alignSelf: 'flex-end', paddingBottom: 8 }}>
-              <input type="checkbox" style={{ width: 'auto' }} checked={compound} onChange={(e) => setCompound(e.target.checked)} />
-              Compound lift (+5 kg overload steps)
-            </label>
-          </div>
-          <label className="field" style={{ marginTop: 10 }}>
-            Instructions — one step per line
-            <textarea rows={4} value={instructions} onChange={(e) => setInstructions(e.target.value)} placeholder={'Set up with…\nBrace your core…\nLower until…'} />
-          </label>
-          <div className="row" style={{ marginTop: 10 }}>
-            <div className="spacer" />
-            <button className="btn" onClick={add}>Add exercise</button>
-          </div>
+    <Modal title={story ? 'Edit story' : 'New story'} onClose={onClose}>
+      <form className="stack" style={{ gap: 14 }} onSubmit={save}>
+        <div className="row" style={{ gap: 16 }}>{photo('before', 'Photo, or before')}{photo('after', 'After (optional)')}</div>
+        <div className="row">
+          <label className="field grow">First name<input value={f.name} onChange={(e) => put({ name: e.target.value })} /></label>
+          <label className="field" style={{ width: 110 }}>Age<input inputMode="numeric" value={f.age} onChange={(e) => put({ age: e.target.value })} /></label>
+          <label className="field" style={{ width: 110 }}>Weeks taken<input inputMode="numeric" value={f.weeks} onChange={(e) => put({ weeks: e.target.value })} /></label>
         </div>
-      )}
+        <label className="field">Result<input value={f.headline} placeholder="Lost 18 kg in 6 months" onChange={(e) => put({ headline: e.target.value })} /></label>
+        <label className="field">In their own words (optional)<textarea rows={3} value={f.quote} onChange={(e) => put({ quote: e.target.value })} /></label>
+        <label><input type="checkbox" checked={f.agreed} onChange={(e) => put({ agreed: e.target.checked })} />This member agreed in writing to show their photos</label>
+        <EditorFoot error={error} busy={busy} action={story ? 'Save story' : 'Add story'} onRemove={story ? () => onRemove(story) : undefined} onClose={onClose} />
+      </form>
+    </Modal>
+  );
+}
 
-      <div className="row" style={{ marginTop: 12 }}>
-        <input className="grow" placeholder="Search exercises…" value={search} onChange={(e) => setSearch(e.target.value)} />
-        <span className="muted">{shown.length} shown</span>
-      </div>
-      <table style={{ marginTop: 8 }}>
-        <tbody>
-          {shown.slice(0, 40).map((ex) => (
-            <tr key={ex.id}>
-              <td><strong>{ex.name}</strong></td>
-              <td><span className="badge dim">{ex.muscle_group}</span></td>
-              <td className="muted">{ex.equipment}</td>
-              <td>
-                {ex.gif_url ? <span className="badge ok">GIF</span> : <span className="badge dim">no GIF</span>}
-                {' '}
-                {ex.video_url ? <span className="badge ok">video</span> : <span className="badge warn">no video</span>}
-              </td>
-              <td style={{ textAlign: 'right' }}>
-                <Upload folder="exercise-gifs" accept="image/gif,image/*" label={ex.gif_url ? 'Change GIF' : 'Upload GIF'} onUploaded={(url) => saveGifUrl(ex, url)} />{' '}
-                {ex.gif_url && <button className="btn ghost small" onClick={() => saveGifUrl(ex, '')} title="Remove GIF">✕</button>}{' '}
-                <button className="btn ghost small" onClick={() => setVideo(ex)}>{ex.video_url ? 'Change video' : 'Attach video'}</button>
-              </td>
-            </tr>
-          ))}
-          {shown.length > 40 && <tr><td colSpan={5} className="muted">…and {shown.length - 40} more — narrow the search.</td></tr>}
-        </tbody>
-      </table>
-    </div>
+/* ---------- videos ---------- */
+
+const VIDEO_KIND: Record<Video['category'], string> = { tutorial: 'How-to', workout: 'Workout', diet: 'Diet', motivation: 'Motivation' };
+const thumb = (url: string) => {
+  const id = youtubeIdFrom(url);
+  return id ? <img src={`https://img.youtube.com/vi/${id}/default.jpg`} alt="" style={{ width: 72, borderRadius: 7, flex: 'none' }} /> : null;
+};
+
+function Videos() {
+  const list = useList<Video>('videos', 'created_at', false);
+  const [open, setOpen] = useState<Video | 'new' | null>(null);
+  return (
+    <section className="card">
+      <div className="card-head"><h2>Videos</h2><span className="muted">YouTube links, unlisted ones too. They play inside the app.</span><div className="spacer" /><button className="btn small" onClick={() => setOpen('new')}><Icon name="plus" size={14} />New video</button></div>
+      {list.error && <div className="error-box">{list.error}</div>}
+      {!list.rows ? <Loading /> : list.rows.length === 0 ? <Empty icon="app" title="No videos yet">The Videos page in the app is empty until you add one.</Empty> : (
+        <div className="table-scroll"><table>
+          <thead><tr><th>Video</th><th>Kind</th><th>Added</th><th>In the app</th><th /></tr></thead>
+          <tbody>
+            {list.rows.map((v) => (
+              <tr key={v.id}>
+                <td><div className="person">{thumb(v.youtube_url)}<button className="linklike" onClick={() => setOpen(v)}>{v.title}</button></div></td>
+                <td className="muted">{VIDEO_KIND[v.category] ?? v.category}</td><td className="muted">{day(v.created_at)}</td>
+                <td><Switch label={`Show ${v.title}`} on={v.published} onChange={(published) => list.change(v.id, { published }, published ? 'Video is showing' : 'Video is hidden')} /></td>
+                <td><div className="row-actions"><button className="btn ghost small" onClick={() => setOpen(v)}>Edit</button></div></td>
+              </tr>
+            ))}
+          </tbody>
+        </table></div>
+      )}
+      {open && <VideoEditor video={open === 'new' ? null : open} onClose={() => setOpen(null)} onSaved={() => (setOpen(null), void list.load())} onRemove={async (v) => (await list.remove(v.id, `"${v.title}"`, 'Video deleted')) && setOpen(null)} />}
+    </section>
+  );
+}
+
+function VideoEditor({ video, onClose, onSaved, onRemove }: { video: Video | null; onClose: () => void; onSaved: () => void; onRemove: (v: Video) => void }) {
+  const toast = useToast();
+  const [f, setF] = useState({ title: video?.title ?? '', url: video?.youtube_url ?? '', category: video?.category ?? ('workout' as Video['category']), description: video?.description ?? '' });
+  const [error, setError] = useState<string | null>(null);
+  const [busy, setBusy] = useState(false);
+  const put = (p: Partial<typeof f>) => (setF((x) => ({ ...x, ...p })), setError(null));
+  async function save(e: React.FormEvent) {
+    e.preventDefault();
+    if (!f.title.trim()) return setError('Give the video a title');
+    if (!youtubeIdFrom(f.url)) return setError('That isn\'t a YouTube link');
+    const row = { title: f.title.trim(), youtube_url: f.url.trim(), category: f.category, description: f.description.trim() || null };
+    setBusy(true);
+    const { error: e2 } = video ? await supabase.from('videos').update(row).eq('id', video.id) : await supabase.from('videos').insert(row);
+    setBusy(false);
+    if (e2) return setError(e2.message);
+    toast(video ? 'Video saved' : 'Video is in the app');
+    onSaved();
+  }
+  return (
+    <Modal title={video ? 'Edit video' : 'New video'} onClose={onClose}>
+      <form className="stack" style={{ gap: 14 }} onSubmit={save}>
+        <div className="row" style={{ flexWrap: 'nowrap' }}>{thumb(f.url)}<label className="field" style={{ flex: 1 }}>YouTube link<input value={f.url} placeholder="https://youtu.be/" onChange={(e) => put({ url: e.target.value })} /></label></div>
+        <div className="row">
+          <label className="field grow">Title<input value={f.title} onChange={(e) => put({ title: e.target.value })} /></label>
+          <label className="field" style={{ minWidth: 150 }}>Kind<select value={f.category} onChange={(e) => put({ category: e.target.value as Video['category'] })}>{Object.entries(VIDEO_KIND).map(([k, v]) => <option key={k} value={k}>{v}</option>)}</select></label>
+        </div>
+        <label className="field">What it covers (optional)<textarea rows={3} value={f.description} onChange={(e) => put({ description: e.target.value })} /></label>
+        <EditorFoot error={error} busy={busy} action={video ? 'Save video' : 'Add video'} onRemove={video ? () => onRemove(video) : undefined} onClose={onClose} />
+      </form>
+    </Modal>
+  );
+}
+
+/* ---------- first-time tips ---------- */
+
+// The sheet a member sees the first time they open each feature. The app has
+// built-in text; what is saved here replaces it, and a YouTube link adds a
+// clip. Keys must match app/src/lib/tutorials.ts.
+const FEATURES: [string, string][] = [
+  ['food_snap', 'Photo of a meal'], ['nutrition', 'Nutrition'], ['water', 'Water'], ['energy', 'Energy (BMR and TDEE)'], ['workout_session', 'Workout session'],
+  ['form_check', 'Form check'], ['challenges', 'Challenges'], ['steps', 'Steps and walking'], ['lab_reports', 'Blood reports'], ['aasha', 'Chat with Aasha'],
+];
+type Tip = { feature_key: string; title: string; youtube_url: string | null; steps: string[]; active: boolean };
+
+function Tutorials() {
+  const [rows, setRows] = useState<Map<string, Tip> | null>(null);
+  const [error, setError] = useState<string | null>(null);
+  const [open, setOpen] = useState<string | null>(null);
+  const load = useCallback(async () => {
+    const { data, error: e } = await supabase.from('feature_tutorials').select('*');
+    setError(e?.message ?? null);
+    setRows(new Map(((data as Tip[]) ?? []).map((r) => [r.feature_key, r])));
+  }, []);
+  useEffect(() => void load(), [load]);
+
+  return (
+    <section className="card">
+      <div className="card-head"><h2>First-time tips</h2><span className="muted">What a member sees the first time they open each feature</span></div>
+      {error && <div className="error-box">{error}</div>}
+      {!rows ? <Loading rows={8} /> : (
+        <div className="table-scroll"><table>
+          <thead><tr><th>Feature</th><th>Tip</th><th>Video</th><th /></tr></thead>
+          <tbody>
+            {FEATURES.map(([key, label]) => {
+              const r = rows.get(key);
+              return (
+                <tr key={key}>
+                  <td><strong>{label}</strong></td>
+                  <td className="muted">{r ? r.title : 'The app\'s own text'}{r && !r.active && <span className="badge warn" style={{ marginLeft: 8 }}>Off</span>}</td>
+                  <td>{(r?.youtube_url && thumb(r.youtube_url)) || <span className="muted">None</span>}</td>
+                  <td><div className="row-actions"><button className="btn ghost small" onClick={() => setOpen(key)}>Edit</button></div></td>
+                </tr>
+              );
+            })}
+          </tbody>
+        </table></div>
+      )}
+      {open && <TipEditor featureKey={open} label={FEATURES.find((x) => x[0] === open)![1]} row={rows?.get(open)} onClose={() => setOpen(null)} onSaved={() => (setOpen(null), void load())} />}
+    </section>
+  );
+}
+
+function TipEditor({ featureKey, label, row, onClose, onSaved }: { featureKey: string; label: string; row?: Tip; onClose: () => void; onSaved: () => void }) {
+  const toast = useToast();
+  const [f, setF] = useState({ title: row?.title ?? '', url: row?.youtube_url ?? '', steps: (row?.steps ?? []).join('\n'), active: row?.active ?? true });
+  const [error, setError] = useState<string | null>(null);
+  const [busy, setBusy] = useState(false);
+  const put = (p: Partial<typeof f>) => (setF((x) => ({ ...x, ...p })), setError(null));
+  async function save(e: React.FormEvent) {
+    e.preventDefault();
+    const steps = f.steps.split('\n').map((s) => s.trim()).filter(Boolean);
+    if (!f.title.trim()) return setError('Give the tip a title');
+    if (f.url.trim() && !youtubeIdFrom(f.url)) return setError('That isn\'t a YouTube link');
+    if (!steps.length) return setError('Write at least one step');
+    setBusy(true);
+    const { error: e2 } = await supabase.from('feature_tutorials').upsert({ feature_key: featureKey, title: f.title.trim(), youtube_url: f.url.trim() || null, steps, active: f.active, updated_at: new Date().toISOString() }, { onConflict: 'feature_key' });
+    setBusy(false);
+    if (e2) return setError(e2.message);
+    toast('Tip saved');
+    onSaved();
+  }
+  return (
+    <Modal title={`Tip for ${label}`} onClose={onClose}>
+      <form className="stack" style={{ gap: 14 }} onSubmit={save}>
+        <label className="field">Title<input value={f.title} onChange={(e) => put({ title: e.target.value })} /></label>
+        <label className="field">Steps, one per line (2 to 4 work best)<textarea rows={5} value={f.steps} onChange={(e) => put({ steps: e.target.value })} /></label>
+        <label className="field">YouTube link to a short clip (optional)<input value={f.url} placeholder="https://youtu.be/" onChange={(e) => put({ url: e.target.value })} /></label>
+        <label><input type="checkbox" checked={f.active} onChange={(e) => put({ active: e.target.checked })} />Show this tip</label>
+        <EditorFoot error={error} busy={busy} action="Save tip" onClose={onClose} />
+      </form>
+    </Modal>
   );
 }

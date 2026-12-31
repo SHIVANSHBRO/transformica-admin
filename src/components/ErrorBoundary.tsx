@@ -1,48 +1,30 @@
 import { Component, ErrorInfo, ReactNode } from 'react';
+import { LogoMark } from '../ui/Logo';
 
-// Catches any render-time crash in the tree below and shows the error instead
-// of an unexplained white screen. Without this, a throw in any page component
-// (or in a module) leaves an empty #root — exactly the blank-screen trap that
-// made the first deploy hard to diagnose.
-type Props = { children: ReactNode };
-type State = { error: Error | null };
+// Shows what went wrong instead of an empty white page when a page crashes.
+export class ErrorBoundary extends Component<{ children: ReactNode }, { error: Error | null }> {
+  state: { error: Error | null } = { error: null };
 
-export class ErrorBoundary extends Component<Props, State> {
-  state: State = { error: null };
-
-  static getDerivedStateFromError(error: Error): State {
+  static getDerivedStateFromError(error: Error) {
     return { error };
   }
-
   componentDidCatch(error: Error, info: ErrorInfo) {
-    // Surface to the console so F12 shows the stack, not just a blank page.
     console.error('Admin crashed:', error, info.componentStack);
   }
 
   render() {
-    if (this.state.error) {
-      return (
-        <div className="login-wrap">
-          <div className="login">
-            <div className="brand">
-              <div className="brand-mark">T</div>
-              <div>
-                <h1>Transformica</h1>
-                <span>Admin console</span>
-              </div>
-            </div>
-            <div className="error-box">
-              Something went wrong loading the panel.
-              <br />
-              <code>{this.state.error.message}</code>
-            </div>
-            <button className="btn ghost" onClick={() => location.reload()}>
-              Reload
-            </button>
-          </div>
+    if (!this.state.error) return this.props.children;
+    return (
+      <div style={{ minHeight: '100%', display: 'grid', placeItems: 'center', padding: 20 }}>
+        <div className="login">
+          <LogoMark size={44} />
+          <h1>This page stopped working</h1>
+          <p className="muted">Nothing you saved is lost. If it happens again, send this line to whoever looks after the panel:</p>
+          <div className="error-box"><code>{this.state.error.message}</code></div>
+          <button className="btn" onClick={() => location.reload()}>Load it again</button>
+          <a href="#/" onClick={() => setTimeout(() => location.reload(), 0)}>Go to Today</a>
         </div>
-      );
-    }
-    return this.props.children;
+      </div>
+    );
   }
 }
